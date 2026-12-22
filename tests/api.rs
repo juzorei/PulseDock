@@ -71,6 +71,15 @@ fn post_json(uri: &str, body: &Value, headers: &[(&str, &str)]) -> Request<Body>
     request("POST", uri, Some(body.to_string()), &all_headers)
 }
 
+fn post_form(uri: &str, body: &str) -> Request<Body> {
+    request(
+        "POST",
+        uri,
+        Some(body.to_string()),
+        &[("content-type", "application/x-www-form-urlencoded")],
+    )
+}
+
 fn event_request(site_id: &str, mut payload: Value, ip: &str, user_agent: &str) -> Request<Body> {
     let object = payload
         .as_object_mut()
@@ -681,6 +690,7 @@ async fn event_ingestion_stats_tops_and_date_ranges() {
             { "name": "signup", "count": 1 }
         ])
     );
+    assert_eq!(stats["goals"], json!([]));
 
     // Single-day range query (today).
     let (status, _, today_stats) =
@@ -713,6 +723,7 @@ async fn event_ingestion_stats_tops_and_date_ranges() {
     assert_eq!(empty_stats["top_pages"], json!([]));
     assert_eq!(empty_stats["top_referrers"], json!([]));
     assert_eq!(empty_stats["top_events"], json!([]));
+    assert_eq!(empty_stats["goals"], json!([]));
 
     // Insert two historical rows directly to verify arbitrary range filtering.
     let record = state.db.find_site(&site_id).unwrap().unwrap();
@@ -1338,4 +1349,767 @@ async fn file_database_persists_across_reopen_and_migrations_are_idempotent() {
             .unwrap()
     };
     assert_eq!(total_events, 1);
+}
+
+#[tokio::test]
+async fn goals_api_crud_validation_auth_and_unknown_site() {
+    let (app, state) = make_app(Some(TEST_TOKEN));
+    let auth = [("authorization", AUTH_BEARER)];
+    let site = create_site(&app, &auth, "Goals API", "goals.example.com").await;
+    let site_id = site["site_id"].as_str().unwrap().to_string();
+    let goals_uri = format!("/api/sites/{site_id}/goals");
+
+    // All goal endpoints require the admin token when it is configured.
+    let response = send(
+        &app,
+        post_json(
+            &goals_uri,
+            &json!({ "name": "Signup", "kind": "event", "target": "signup" }),
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let (_, _, body) = json_parts(response).await;
+    assert_eq!(body["error"], "unauthorized");
+
+    let response = send(&app, get(&goals_uri)).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        header_of(&response, "www-authenticate").as_deref(),
+        Some("Bearer")
+    );
+    let _ = read_json(response).await;
+
+    let delete_uri = format!("{goals_uri}/1");
+    let response = send(&app, request("DELETE", &delete_uri, None, &[])).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let _ = read_json(response).await;
+
+    // Unknown site returns 404 JSON errors.
+    let response = send(
+        &app,
+        post_json(
+            "/api/sites/ps_missing/goals",
+            &json!({ "name": "Signup", "kind": "event", "target": "signup" }),
+            &auth,
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let (_, _, body) = json_parts(response).await;
+    assert_eq!(body["error"], "site not found");
+
+    let response = send(&app, get_with("/api/sites/ps_missing/goals", &auth)).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let _ = read_json(response).await;
+
+    let response = send(
+        &app,
+        request("DELETE", "/api/sites/ps_missing/goals/1", None, &auth),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let _ = read_json(response).await;
+
+    // Validation errors return structured JSON 400 responses.
+    for payload in [
+        json!({ "name": "   ", "kind": "event", "target": "signup" }),
+        json!({ "name": "x".repeat(65), "kind": "event", "target": "signup" }),
+        json!({ "name": "Signup", "kind": "click", "target": "signup" }),
+        json!({ "name": "Signup", "kind": "event", "target": "   " }),
+    ] {
+        let response = send(&app, post_json(&goals_uri, &payload, &auth)).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "payload: {payload}"
+        );
+        let (_, headers, body) = json_parts(response).await;
+        assert!(
+            headers
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .starts_with("application/json"),
+            "payload {payload} returned non-JSON error"
+        );
+        assert!(body["error"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty()));
+    }
+
+    // Missing required field and malformed JSON map to JSON 400.
+    let response = send(
+        &app,
+        post_json(
+            &goals_uri,
+            &json!({ "name": "Signup", "kind": "event" }),
+            &auth,
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let (_, _, body) = json_parts(response).await;
+    assert!(body["error"].as_str().unwrap().contains("invalid JSON"));
+
+    let response = send(
+        &app,
+        request(
+            "POST",
+            &goals_uri,
+            Some("{not valid json".to_string()),
+            &[
+                ("content-type", "application/json"),
+                ("authorization", AUTH_BEARER),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let (_, _, body) = json_parts(response).await;
+    assert!(body["error"].as_str().unwrap().contains("invalid JSON"));
+
+    // Create event and path goals; fields are normalized.
+    let (status, _, event_goal) = json_parts(
+        send(
+            &app,
+            post_json(
+                &goals_uri,
+                &json!({ "name": "  Signup  ", "kind": "EVENT", "target": " signup " }),
+                &auth,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let event_goal_id = event_goal["id"].as_i64().expect("goal id");
+    assert!(event_goal_id > 0);
+    assert_eq!(event_goal["name"], "Signup");
+    assert_eq!(event_goal["kind"], "event");
+    assert_eq!(event_goal["target"], "signup");
+    assert!(event_goal["created_at"].as_str().unwrap().ends_with('Z'));
+    assert!(event_goal.get("site_id").is_none());
+
+    let (status, _, path_goal) = json_parts(
+        send(
+            &app,
+            post_json(
+                &goals_uri,
+                &json!({ "name": "Pricing", "kind": "path", "target": "/pricing" }),
+                &auth,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let path_goal_id = path_goal["id"].as_i64().unwrap();
+    assert_eq!(path_goal["kind"], "path");
+    assert_eq!(path_goal["target"], "/pricing");
+
+    // Duplicate goal name for the same site returns 409.
+    let response = send(
+        &app,
+        post_json(
+            &goals_uri,
+            &json!({ "name": "Signup", "kind": "path", "target": "/other" }),
+            &auth,
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let (_, _, body) = json_parts(response).await;
+    assert!(body["error"].as_str().unwrap().contains("already exists"));
+
+    // List goals with conversions and conversion rate.
+    let response = send(&app, get_with(&goals_uri, &auth)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let list = read_json(response).await;
+    let items = list.as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["id"], json!(event_goal_id));
+    assert_eq!(items[0]["name"], "Signup");
+    assert_eq!(items[0]["kind"], "event");
+    assert_eq!(items[0]["target"], "signup");
+    assert_eq!(items[0]["conversions"], 0);
+    assert_eq!(items[0]["conversion_rate"], 0.0);
+    assert_eq!(items[1]["id"], json!(path_goal_id));
+    assert_eq!(items[1]["name"], "Pricing");
+    assert_eq!(items[1]["kind"], "path");
+    assert_eq!(items[1]["target"], "/pricing");
+
+    // X-API-Token also works; invalid ranges are rejected.
+    let response = send(&app, get_with(&goals_uri, &[("x-api-token", TEST_TOKEN)])).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = read_json(response).await;
+    let response = send(
+        &app,
+        get_with(&format!("{goals_uri}?from=bad-date&to=2026-01-01"), &auth),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let (_, _, body) = json_parts(response).await;
+    assert!(body["error"]
+        .as_str()
+        .is_some_and(|message| !message.is_empty()));
+
+    // Deleting unknown goals returns 404; deleting without a token is 401.
+    let response = send(
+        &app,
+        request("DELETE", &format!("{goals_uri}/999999"), None, &auth),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let (_, _, body) = json_parts(response).await;
+    assert_eq!(body["error"], "goal not found");
+
+    let response = send(
+        &app,
+        request("DELETE", &format!("{goals_uri}/{event_goal_id}"), None, &[]),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        state
+            .db
+            .list_goals(state.db.find_site(&site_id).unwrap().unwrap().id)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Delete an existing goal -> 204, then 404 on repeat.
+    let response = send(
+        &app,
+        request(
+            "DELETE",
+            &format!("{goals_uri}/{event_goal_id}"),
+            None,
+            &auth,
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(read_text(response).await.is_empty());
+
+    let response = send(
+        &app,
+        request(
+            "DELETE",
+            &format!("{goals_uri}/{event_goal_id}"),
+            None,
+            &auth,
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = send(&app, get_with(&goals_uri, &auth)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let list = read_json(response).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    // Goal names are scoped per site: the same name is allowed elsewhere and a
+    // goal cannot be deleted through another site's URL.
+    let second_site = create_site(&app, &auth, "Second", "second.example").await;
+    let second_id = second_site["site_id"].as_str().unwrap();
+    let response = send(
+        &app,
+        post_json(
+            &format!("/api/sites/{second_id}/goals"),
+            &json!({ "name": "Signup", "kind": "event", "target": "signup" }),
+            &auth,
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let _ = read_json(response).await;
+    let response = send(
+        &app,
+        request(
+            "DELETE",
+            &format!("/api/sites/{second_id}/goals/{path_goal_id}"),
+            None,
+            &auth,
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = send(&app, get_with(&goals_uri, &auth)).await;
+    let list = read_json(response).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    // Without an admin token the goal API is open (development mode).
+    let (open_app, _open_state) = make_app(None);
+    let open_site = create_site(&open_app, &[], "Open", "open-goals.example").await;
+    let open_id = open_site["site_id"].as_str().unwrap();
+    let open_uri = format!("/api/sites/{open_id}/goals");
+    let response = send(
+        &open_app,
+        post_json(
+            &open_uri,
+            &json!({ "name": "Open goal", "kind": "path", "target": "/" }),
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = read_json(response).await;
+    let open_goal_id = created["id"].as_i64().unwrap();
+    let response = send(&open_app, get(&open_uri)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let list = read_json(response).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    let response = send(
+        &open_app,
+        request("DELETE", &format!("{open_uri}/{open_goal_id}"), None, &[]),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn stats_includes_goal_conversions_and_conversion_rates_with_date_ranges() {
+    let (app, state) = make_app(Some(TEST_TOKEN));
+    let auth = [("authorization", AUTH_BEARER)];
+    let site = create_site(&app, &auth, "Conversions", "conv.example").await;
+    let site_id = site["site_id"].as_str().unwrap().to_string();
+    let record = state.db.find_site(&site_id).unwrap().unwrap();
+
+    let signup = state
+        .db
+        .create_goal(record.id, "Signup", "event", "signup")
+        .unwrap();
+    let pricing = state
+        .db
+        .create_goal(record.id, "Pricing", "path", "/pricing")
+        .unwrap();
+
+    let rows = [
+        stored_event(
+            "pageview",
+            None,
+            "/",
+            "v_a",
+            "session_a",
+            "2026-01-10",
+            None,
+        ),
+        stored_event(
+            "pageview",
+            None,
+            "/pricing",
+            "v_a",
+            "session_a",
+            "2026-01-10",
+            None,
+        ),
+        stored_event(
+            "event",
+            Some("signup"),
+            "/",
+            "v_a",
+            "session_a",
+            "2026-01-10",
+            None,
+        ),
+        stored_event(
+            "event",
+            Some("signup"),
+            "/",
+            "v_a",
+            "session_a",
+            "2026-01-10",
+            None,
+        ),
+        stored_event(
+            "pageview",
+            None,
+            "/about",
+            "v_b",
+            "session_b",
+            "2026-01-10",
+            None,
+        ),
+        stored_event(
+            "pageview",
+            None,
+            "/",
+            "v_c",
+            "session_c",
+            "2026-01-10",
+            None,
+        ),
+        stored_event(
+            "pageview",
+            None,
+            "/pricing",
+            "v_d",
+            "session_d",
+            "2026-01-11",
+            None,
+        ),
+        stored_event(
+            "event",
+            Some("signup"),
+            "/",
+            "v_d",
+            "session_d",
+            "2026-01-11",
+            None,
+        ),
+        stored_event(
+            "pageview",
+            None,
+            "/blog",
+            "v_e",
+            "session_e",
+            "2026-01-11",
+            None,
+        ),
+    ];
+    for row in &rows {
+        state.db.insert_event(record.id, row).unwrap();
+    }
+
+    let stats_uri = format!("/api/sites/{site_id}/stats");
+
+    // 2026-01-10: 3 sessions. Signup has 2 events in one session (1/3 = 0.3333);
+    // pricing has 1 pageview in one session (1/3 = 0.3333).
+    let (status, _, stats) = json_parts(
+        send(
+            &app,
+            get(&format!("{stats_uri}?from=2026-01-10&to=2026-01-10")),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stats["totals"]["sessions"], 3);
+    assert_eq!(
+        stats["goals"],
+        json!([
+            {
+                "id": signup.id,
+                "name": "Signup",
+                "kind": "event",
+                "target": "signup",
+                "conversions": 2,
+                "conversion_rate": 0.3333
+            },
+            {
+                "id": pricing.id,
+                "name": "Pricing",
+                "kind": "path",
+                "target": "/pricing",
+                "conversions": 1,
+                "conversion_rate": 0.3333
+            }
+        ])
+    );
+
+    // 2026-01-10..2026-01-11: 5 sessions; 3 signup events and 2 pricing
+    // pageviews, each occurring in 2 of 5 sessions (0.4).
+    let (status, _, stats) = json_parts(
+        send(
+            &app,
+            get(&format!("{stats_uri}?from=2026-01-10&to=2026-01-11")),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stats["totals"]["sessions"], 5);
+    assert_eq!(stats["goals"][0]["conversions"], 3);
+    assert_eq!(stats["goals"][0]["conversion_rate"], 0.4);
+    assert_eq!(stats["goals"][1]["conversions"], 2);
+    assert_eq!(stats["goals"][1]["conversion_rate"], 0.4);
+
+    // 2026-01-11 only: 2 sessions, one conversion per goal in 1/2 sessions.
+    let (status, _, stats) = json_parts(
+        send(
+            &app,
+            get(&format!("{stats_uri}?from=2026-01-11&to=2026-01-11")),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stats["goals"][0]["conversions"], 1);
+    assert_eq!(stats["goals"][0]["conversion_rate"], 0.5);
+    assert_eq!(stats["goals"][1]["conversions"], 1);
+    assert_eq!(stats["goals"][1]["conversion_rate"], 0.5);
+
+    // Range with no events: zero conversions and 0.0 rates.
+    let (status, _, stats) = json_parts(
+        send(
+            &app,
+            get(&format!("{stats_uri}?from=2026-01-12&to=2026-01-13")),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stats["totals"]["sessions"], 0);
+    assert_eq!(stats["goals"][0]["conversions"], 0);
+    assert_eq!(stats["goals"][0]["conversion_rate"], 0.0);
+    assert_eq!(stats["goals"][1]["conversions"], 0);
+    assert_eq!(stats["goals"][1]["conversion_rate"], 0.0);
+
+    // The goals list API reports the same conversions for the same range and is
+    // still protected by the admin token.
+    let goals_uri = format!("/api/sites/{site_id}/goals?from=2026-01-10&to=2026-01-10");
+    let response = send(&app, get(&goals_uri)).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let _ = read_json(response).await;
+    let response = send(&app, get_with(&goals_uri, &auth)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let goals = read_json(response).await;
+    assert_eq!(
+        goals,
+        json!([
+            {
+                "id": signup.id,
+                "name": "Signup",
+                "kind": "event",
+                "target": "signup",
+                "conversions": 2,
+                "conversion_rate": 0.3333
+            },
+            {
+                "id": pricing.id,
+                "name": "Pricing",
+                "kind": "path",
+                "target": "/pricing",
+                "conversions": 1,
+                "conversion_rate": 0.3333
+            }
+        ])
+    );
+
+    // Default stats (public, no token) always includes the goals array.
+    let (status, _, stats) = json_parts(send(&app, get(&stats_uri)).await).await;
+    assert_eq!(status, StatusCode::OK);
+    let default_goals = stats["goals"].as_array().unwrap();
+    assert_eq!(default_goals.len(), 2);
+    assert_eq!(default_goals[0]["name"], "Signup");
+    assert_eq!(default_goals[1]["name"], "Pricing");
+}
+
+#[tokio::test]
+async fn dashboard_shows_goals_and_ui_forms_manage_goals_in_open_mode() {
+    let (app, state) = make_app(None);
+    let site = state.db.create_site("UI Goals", "uigoals.example").unwrap();
+    let record = state.db.find_site(&site.site_id).unwrap().unwrap();
+    let today = today_string();
+    for row in [
+        stored_event("pageview", None, "/pricing", "uv_a", "us_a", &today, None),
+        stored_event(
+            "event",
+            Some("signup"),
+            "/pricing",
+            "uv_a",
+            "us_a",
+            &today,
+            None,
+        ),
+        stored_event("pageview", None, "/", "uv_b", "us_b", &today, None),
+    ] {
+        state.db.insert_event(record.id, &row).unwrap();
+    }
+
+    let dashboard_uri = format!("/sites/{}", site.site_id);
+    let goals_uri = format!("/sites/{}/goals", site.site_id);
+
+    // Dashboard renders the Goals section and add form.
+    let response = send(&app, get(&dashboard_uri)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = read_text(response).await;
+    assert!(html.contains("Goals"));
+    assert!(html.contains("No goals configured yet."));
+    assert!(html.contains(&format!("method=\"post\" action=\"{goals_uri}\"")));
+    assert!(html.contains("name=\"name\""));
+    assert!(html.contains("name=\"kind\""));
+    assert!(html.contains("name=\"target\""));
+    assert!(html.contains("Add goal"));
+
+    // Add an event goal and a path goal through the HTML form endpoints.
+    let response = send(
+        &app,
+        post_form(&goals_uri, "name=Signup&kind=event&target=signup"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        header_of(&response, "location").as_deref(),
+        Some(dashboard_uri.as_str())
+    );
+
+    let response = send(
+        &app,
+        post_form(&goals_uri, "name=Pricing+page&kind=path&target=%2Fpricing"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+
+    let goals = state.db.list_goals(record.id).unwrap();
+    assert_eq!(goals.len(), 2);
+    assert_eq!(goals[0].name, "Signup");
+    assert_eq!(goals[0].kind, "event");
+    assert_eq!(goals[0].target, "signup");
+    assert_eq!(goals[1].name, "Pricing page");
+    assert_eq!(goals[1].kind, "path");
+    assert_eq!(goals[1].target, "/pricing");
+    let pricing_goal_id = goals[1].id;
+
+    // Dashboard lists goals with conversions, rates and delete controls.
+    let response = send(&app, get(&dashboard_uri)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = read_text(response).await;
+    for needle in [
+        "Goals",
+        "Signup",
+        "Pricing page",
+        "event",
+        "path",
+        "signup",
+        "/pricing",
+        "50,0 %",
+        "Add goal",
+    ] {
+        assert!(html.contains(needle), "dashboard is missing {needle:?}");
+    }
+    assert!(html.contains(&format!(
+        "action=\"/sites/{}/goals/{pricing_goal_id}/delete\"",
+        site.site_id
+    )));
+
+    // Duplicate names and invalid input are rejected with readable errors.
+    let response = send(
+        &app,
+        post_form(&goals_uri, "name=Signup&kind=path&target=%2Fother"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let html = read_text(response).await;
+    assert!(html.contains("already exists"));
+    assert_eq!(state.db.list_goals(record.id).unwrap().len(), 2);
+
+    let response = send(
+        &app,
+        post_form(&goals_uri, "name=&kind=event&target=signup"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let html = read_text(response).await;
+    assert!(html.contains("name is required"));
+
+    let response = send(
+        &app,
+        post_form(&goals_uri, "name=Broken&kind=click&target=x"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(state.db.list_goals(record.id).unwrap().len(), 2);
+
+    // Unknown site on the form endpoint returns an HTML 404.
+    let response = send(
+        &app,
+        post_form(
+            "/sites/ps_missing/goals",
+            "name=Signup&kind=event&target=signup",
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let html = read_text(response).await;
+    assert!(html.contains("Site not found"));
+
+    // HTML escaping is preserved in the rendered goal table.
+    let response = send(
+        &app,
+        post_form(
+            &goals_uri,
+            "name=%3Cscript%3Ealert(1)%3C%2Fscript%3E&kind=path&target=%2Fxss",
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let response = send(&app, get(&dashboard_uri)).await;
+    let html = read_text(response).await;
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(!html.contains("<script>alert(1)</script>"));
+
+    // Delete through the form endpoint; repeat delete returns 404.
+    let delete_uri = format!("/sites/{}/goals/{pricing_goal_id}/delete", site.site_id);
+    let response = send(&app, post_form(&delete_uri, "")).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        header_of(&response, "location").as_deref(),
+        Some(dashboard_uri.as_str())
+    );
+    assert!(state
+        .db
+        .list_goals(record.id)
+        .unwrap()
+        .iter()
+        .all(|goal| goal.id != pricing_goal_id));
+
+    let response = send(&app, post_form(&delete_uri, "")).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let html = read_text(response).await;
+    assert!(html.contains("Goal not found"));
+
+    let response = send(&app, get(&dashboard_uri)).await;
+    let html = read_text(response).await;
+    assert!(html.contains("Signup"));
+    assert!(!html.contains("Pricing page"));
+}
+
+#[tokio::test]
+async fn ui_goal_forms_are_locked_when_admin_token_is_configured() {
+    let (app, state) = make_app(Some(TEST_TOKEN));
+    let site = state.db.create_site("Locked", "locked.example").unwrap();
+    let record = state.db.find_site(&site.site_id).unwrap().unwrap();
+    let goal = state
+        .db
+        .create_goal(record.id, "Signup", "event", "signup")
+        .unwrap();
+
+    // Goal list remains visible, but forms are hidden and management is locked.
+    let response = send(&app, get(&format!("/sites/{}", site.site_id))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = read_text(response).await;
+    assert!(html.contains("Goals"));
+    assert!(html.contains("Signup"));
+    assert!(html.contains("Goal management is locked"));
+    assert!(!html.contains(&format!("action=\"/sites/{}/goals\"", site.site_id)));
+    assert!(!html.contains(&format!("/sites/{}/goals/{}/delete", site.site_id, goal.id)));
+
+    // Form POST endpoints reject changes when the admin token is configured.
+    let response = send(
+        &app,
+        post_form(
+            &format!("/sites/{}/goals", site.site_id),
+            "name=Other&kind=event&target=other",
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let html = read_text(response).await;
+    assert!(html.contains("Goal management is locked"));
+    assert_eq!(state.db.list_goals(record.id).unwrap().len(), 1);
+
+    let response = send(
+        &app,
+        post_form(
+            &format!("/sites/{}/goals/{}/delete", site.site_id, goal.id),
+            "",
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(state.db.list_goals(record.id).unwrap().len(), 1);
 }
