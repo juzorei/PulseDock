@@ -14,10 +14,19 @@ use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// Maximum length (characters) of a goal name.
 pub const GOAL_NAME_MAX_CHARS: usize = 64;
+
+/// Maximum length (characters) of a funnel name.
+pub const FUNNEL_NAME_MAX_CHARS: usize = 64;
+
+/// Minimum number of steps in a funnel.
+pub const FUNNEL_MIN_STEPS: usize = 2;
+
+/// Maximum number of steps in a funnel.
+pub const FUNNEL_MAX_STEPS: usize = 8;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS sites (
@@ -69,6 +78,19 @@ CREATE TABLE IF NOT EXISTS goals (
 );
 
 CREATE INDEX IF NOT EXISTS idx_goals_site ON goals (site_id);
+"#;
+
+const SCHEMA_V3: &str = r#"
+CREATE TABLE IF NOT EXISTS funnels (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id    INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    name       TEXT NOT NULL,
+    steps_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(site_id, name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_funnels_site ON funnels (site_id);
 "#;
 
 /// Public site information as returned by the API and used by the UI.
@@ -133,6 +155,61 @@ impl std::fmt::Display for GoalError {
 }
 
 impl std::error::Error for GoalError {}
+
+/// One step of a conversion funnel.
+///
+/// `kind` is either `event` (matches `events.name = target`) or `path`
+/// (matches `type = 'pageview'` with `events.path = target`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FunnelStep {
+    pub kind: String,
+    pub target: String,
+}
+
+/// A multi-step conversion funnel configured for a site.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Funnel {
+    pub id: i64,
+    pub name: String,
+    pub steps: Vec<FunnelStep>,
+    pub created_at: String,
+}
+
+/// Errors returned while creating a funnel.
+#[derive(Debug)]
+pub enum FunnelError {
+    /// The submitted fields failed validation; the string is user-facing.
+    Invalid(String),
+    /// A funnel with the same name already exists for this site.
+    DuplicateName,
+    /// Unexpected storage failure.
+    Database(anyhow::Error),
+}
+
+impl FunnelError {
+    /// User-facing message for this error.
+    pub fn message(&self) -> String {
+        match self {
+            FunnelError::Invalid(message) => message.clone(),
+            FunnelError::DuplicateName => "a funnel with this name already exists".to_string(),
+            FunnelError::Database(err) => err.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for FunnelError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FunnelError::Invalid(message) => formatter.write_str(message),
+            FunnelError::DuplicateName => {
+                formatter.write_str("a funnel with this name already exists")
+            }
+            FunnelError::Database(err) => write!(formatter, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for FunnelError {}
 
 /// A fully prepared event ready to be inserted into `events`.
 #[derive(Debug, Clone)]
@@ -233,6 +310,11 @@ impl Database {
         if current < 2 {
             tx.execute_batch(SCHEMA_V2)
                 .context("failed to apply PulseDock schema v2 (goals)")?;
+        }
+
+        if current < 3 {
+            tx.execute_batch(SCHEMA_V3)
+                .context("failed to apply PulseDock schema v3 (funnels)")?;
         }
 
         if current < SCHEMA_VERSION {
@@ -468,6 +550,101 @@ impl Database {
         Ok(affected > 0)
     }
 
+    /// Create a funnel for a site. Names are unique per site.
+    pub fn create_funnel(
+        &self,
+        site_internal_id: i64,
+        name: &str,
+        steps: &[FunnelStep],
+    ) -> std::result::Result<Funnel, FunnelError> {
+        let (name, steps) = normalize_funnel_fields(name, steps).map_err(FunnelError::Invalid)?;
+        let steps_json = serde_json::to_string(&steps).map_err(|err| {
+            FunnelError::Database(anyhow!(err).context("failed to serialize funnel steps"))
+        })?;
+        let conn = self.lock().map_err(FunnelError::Database)?;
+
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM funnels WHERE site_id = ?1 AND name = ?2 LIMIT 1",
+                params![site_internal_id, &name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| {
+                FunnelError::Database(anyhow!(err).context("failed to check existing funnel name"))
+            })?;
+        if exists.is_some() {
+            return Err(FunnelError::DuplicateName);
+        }
+
+        let created_at = now_rfc3339();
+        let result = conn.execute(
+            "INSERT INTO funnels (site_id, name, steps_json, created_at) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![site_internal_id, &name, &steps_json, &created_at],
+        );
+        match result {
+            Ok(_) => Ok(Funnel {
+                id: conn.last_insert_rowid(),
+                name,
+                steps,
+                created_at,
+            }),
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == ErrorCode::ConstraintViolation =>
+            {
+                Err(FunnelError::DuplicateName)
+            }
+            Err(err) => Err(FunnelError::Database(
+                anyhow!(err).context("failed to insert funnel"),
+            )),
+        }
+    }
+
+    /// List all funnels for a site in creation order.
+    pub fn list_funnels(&self, site_internal_id: i64) -> Result<Vec<Funnel>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, steps_json, created_at \
+                 FROM funnels WHERE site_id = ?1 ORDER BY id ASC",
+            )
+            .context("failed to prepare funnel list query")?;
+        let rows = stmt
+            .query_map(params![site_internal_id], map_funnel_row)
+            .context("failed to query funnels")?;
+        let mut funnels = Vec::new();
+        for row in rows {
+            funnels.push(row.context("failed to read funnel row")?);
+        }
+        Ok(funnels)
+    }
+
+    /// Find a funnel belonging to a site.
+    pub fn find_funnel(&self, site_internal_id: i64, funnel_id: i64) -> Result<Option<Funnel>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, name, steps_json, created_at \
+             FROM funnels WHERE id = ?1 AND site_id = ?2 LIMIT 1",
+            params![funnel_id, site_internal_id],
+            map_funnel_row,
+        )
+        .optional()
+        .context("failed to look up funnel")
+    }
+
+    /// Delete a funnel belonging to a site. Returns whether a row was removed.
+    pub fn delete_funnel(&self, site_internal_id: i64, funnel_id: i64) -> Result<bool> {
+        let conn = self.lock()?;
+        let affected = conn
+            .execute(
+                "DELETE FROM funnels WHERE id = ?1 AND site_id = ?2",
+                params![funnel_id, site_internal_id],
+            )
+            .context("failed to delete funnel")?;
+        Ok(affected > 0)
+    }
+
     /// Simple database liveness check used by `/health`.
     pub fn ping(&self) -> Result<()> {
         let conn = self.lock()?;
@@ -486,6 +663,19 @@ fn map_site_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<SiteRecord> {
             domain: row.get(3)?,
             created_at: row.get(4)?,
         },
+    })
+}
+
+fn map_funnel_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Funnel> {
+    let steps_json: String = row.get(2)?;
+    let steps: Vec<FunnelStep> = serde_json::from_str(&steps_json).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(err))
+    })?;
+    Ok(Funnel {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        steps,
+        created_at: row.get(3)?,
     })
 }
 
@@ -522,6 +712,79 @@ pub fn normalize_goal_fields(
         return Err("target is required".to_string());
     }
     Ok((name.to_string(), kind, target.to_string()))
+}
+
+/// Validate and normalize funnel fields.
+///
+/// * `name` is trimmed and must be 1..=64 characters;
+/// * `steps` must contain 2..=8 steps;
+/// * each step `kind` is trimmed, lowercased and must be `event` or `path`;
+/// * each step `target` is trimmed and must be non-empty.
+pub fn normalize_funnel_fields(
+    name: &str,
+    steps: &[FunnelStep],
+) -> std::result::Result<(String, Vec<FunnelStep>), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("name is required".to_string());
+    }
+    if name.chars().count() > FUNNEL_NAME_MAX_CHARS {
+        return Err(format!(
+            "name must be at most {FUNNEL_NAME_MAX_CHARS} characters"
+        ));
+    }
+    if steps.len() < FUNNEL_MIN_STEPS || steps.len() > FUNNEL_MAX_STEPS {
+        return Err(format!(
+            "a funnel must have between {FUNNEL_MIN_STEPS} and {FUNNEL_MAX_STEPS} steps"
+        ));
+    }
+
+    let mut normalized = Vec::with_capacity(steps.len());
+    for (index, step) in steps.iter().enumerate() {
+        let kind = step.kind.trim().to_ascii_lowercase();
+        if kind != "event" && kind != "path" {
+            return Err(format!(
+                "step {}: kind must be \"event\" or \"path\"",
+                index + 1
+            ));
+        }
+        let target = step.target.trim();
+        if target.is_empty() {
+            return Err(format!("step {}: target is required", index + 1));
+        }
+        normalized.push(FunnelStep {
+            kind,
+            target: target.to_string(),
+        });
+    }
+
+    Ok((name.to_string(), normalized))
+}
+
+/// Parse the dashboard textarea format for funnel steps.
+///
+/// Each non-empty line is one `kind:target` step (for example `path:/pricing`
+/// or `event:signup`). Blank lines are ignored; the resulting steps still go
+/// through [`normalize_funnel_fields`] before being stored.
+pub fn parse_funnel_steps_text(text: &str) -> std::result::Result<Vec<FunnelStep>, String> {
+    let mut steps = Vec::new();
+    for (index, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((kind, target)) = line.split_once(':') else {
+            return Err(format!(
+                "step {}: expected kind:target (for example path:/pricing or event:signup)",
+                index + 1
+            ));
+        };
+        steps.push(FunnelStep {
+            kind: kind.trim().to_string(),
+            target: target.trim().to_string(),
+        });
+    }
+    Ok(steps)
 }
 
 /// Validate site name/domain and return their normalized forms.
@@ -634,6 +897,227 @@ mod tests {
             )
             .unwrap();
         assert_eq!(goal_cols, 6);
+        let funnel_cols: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('funnels')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(funnel_cols, 5);
+    }
+
+    #[test]
+    fn normalizes_and_validates_funnel_fields() {
+        let steps = vec![
+            FunnelStep {
+                kind: " PATH ".to_string(),
+                target: " /pricing ".to_string(),
+            },
+            FunnelStep {
+                kind: "EVENT".to_string(),
+                target: " signup ".to_string(),
+            },
+        ];
+        assert_eq!(
+            normalize_funnel_fields("  Signup  ", &steps).unwrap(),
+            (
+                "Signup".to_string(),
+                vec![
+                    FunnelStep {
+                        kind: "path".to_string(),
+                        target: "/pricing".to_string(),
+                    },
+                    FunnelStep {
+                        kind: "event".to_string(),
+                        target: "signup".to_string(),
+                    },
+                ]
+            )
+        );
+
+        let valid_step = |kind: &str, target: &str| FunnelStep {
+            kind: kind.to_string(),
+            target: target.to_string(),
+        };
+        let two = vec![valid_step("event", "a"), valid_step("event", "b")];
+        let eight: Vec<FunnelStep> = (0..8)
+            .map(|index| valid_step("event", &format!("step_{index}")))
+            .collect();
+        let nine: Vec<FunnelStep> = (0..9)
+            .map(|index| valid_step("event", &format!("step_{index}")))
+            .collect();
+
+        assert!(normalize_funnel_fields("", &two).is_err());
+        assert!(normalize_funnel_fields("   ", &two).is_err());
+        assert!(normalize_funnel_fields(&"x".repeat(65), &two).is_err());
+        assert!(normalize_funnel_fields(&"x".repeat(64), &two).is_ok());
+        assert!(normalize_funnel_fields("Funnel", &[]).is_err());
+        assert!(normalize_funnel_fields("Funnel", &[valid_step("event", "only")]).is_err());
+        assert!(normalize_funnel_fields("Funnel", &two).is_ok());
+        assert!(normalize_funnel_fields("Funnel", &eight).is_ok());
+        assert!(normalize_funnel_fields("Funnel", &nine).is_err());
+        for bad_steps in [
+            vec![valid_step("click", "signup"), valid_step("event", "b")],
+            vec![valid_step("event", ""), valid_step("event", "b")],
+            vec![valid_step("event", "a"), valid_step("", "b")],
+            vec![valid_step("event", "a"), valid_step("event", "   ")],
+        ] {
+            assert!(normalize_funnel_fields("Funnel", &bad_steps).is_err());
+        }
+    }
+
+    #[test]
+    fn parses_funnel_steps_text() {
+        assert_eq!(
+            parse_funnel_steps_text("  path:/\n\npath:/checkout\r\nevent:signup  ").unwrap(),
+            vec![
+                FunnelStep {
+                    kind: "path".to_string(),
+                    target: "/".to_string(),
+                },
+                FunnelStep {
+                    kind: "path".to_string(),
+                    target: "/checkout".to_string(),
+                },
+                FunnelStep {
+                    kind: "event".to_string(),
+                    target: "signup".to_string(),
+                },
+            ]
+        );
+        assert!(parse_funnel_steps_text("").unwrap().is_empty());
+        assert!(parse_funnel_steps_text("   \n  ").unwrap().is_empty());
+        // A path target may itself contain a colon.
+        assert_eq!(
+            parse_funnel_steps_text("path:/item:42").unwrap(),
+            vec![FunnelStep {
+                kind: "path".to_string(),
+                target: "/item:42".to_string(),
+            }]
+        );
+        let error = parse_funnel_steps_text("path:/\nnot-a-step").unwrap_err();
+        assert!(error.contains("step 2"));
+        assert!(error.contains("kind:target"));
+    }
+
+    #[test]
+    fn creates_lists_finds_and_deletes_funnels_with_unique_names() {
+        let db = Database::open_in_memory().unwrap();
+        let site = db.create_site("Funnels", "funnels.example").unwrap();
+        let other = db.create_site("Other", "other.example").unwrap();
+        let site_id = db.find_site(&site.site_id).unwrap().unwrap().id;
+        let other_id = db.find_site(&other.site_id).unwrap().unwrap().id;
+
+        let steps = vec![
+            FunnelStep {
+                kind: "path".to_string(),
+                target: "/".to_string(),
+            },
+            FunnelStep {
+                kind: "event".to_string(),
+                target: "signup".to_string(),
+            },
+        ];
+        let first = db.create_funnel(site_id, "  Signup  ", &steps).unwrap();
+        assert!(first.id > 0);
+        assert_eq!(first.name, "Signup");
+        assert_eq!(first.steps, steps);
+        assert!(first.created_at.ends_with('Z'));
+
+        // Duplicate names are rejected per site.
+        assert!(matches!(
+            db.create_funnel(site_id, "Signup", &steps),
+            Err(FunnelError::DuplicateName)
+        ));
+        // The same name is allowed for a different site.
+        let other_funnel = db.create_funnel(other_id, "Signup", &steps).unwrap();
+        assert_eq!(other_funnel.steps, steps);
+
+        let second_steps = vec![
+            FunnelStep {
+                kind: "event".to_string(),
+                target: "visit".to_string(),
+            },
+            FunnelStep {
+                kind: "event".to_string(),
+                target: "buy".to_string(),
+            },
+            FunnelStep {
+                kind: "path".to_string(),
+                target: "/thanks".to_string(),
+            },
+        ];
+        let second = db
+            .create_funnel(site_id, "Checkout", &second_steps)
+            .unwrap();
+        let listed = db.list_funnels(site_id).unwrap();
+        assert_eq!(
+            listed.iter().map(|funnel| funnel.id).collect::<Vec<_>>(),
+            vec![first.id, second.id]
+        );
+        assert_eq!(listed[0].name, "Signup");
+        assert_eq!(listed[1].steps, second_steps);
+
+        // find_funnel is scoped to the site.
+        assert_eq!(
+            db.find_funnel(site_id, second.id).unwrap(),
+            Some(second.clone())
+        );
+        assert!(db.find_funnel(other_id, second.id).unwrap().is_none());
+        assert!(db.find_funnel(site_id, 999_999).unwrap().is_none());
+
+        // Invalid input is reported as validation errors.
+        for (name, bad_steps) in [
+            ("", steps.clone()),
+            (&"a".repeat(65), steps.clone()),
+            ("One step", vec![steps[0].clone()]),
+            (
+                "Bad kind",
+                vec![
+                    FunnelStep {
+                        kind: "pageview".to_string(),
+                        target: "/".to_string(),
+                    },
+                    steps[1].clone(),
+                ],
+            ),
+            (
+                "Empty target",
+                vec![
+                    steps[0].clone(),
+                    FunnelStep {
+                        kind: "event".to_string(),
+                        target: "   ".to_string(),
+                    },
+                ],
+            ),
+        ] {
+            assert!(
+                matches!(
+                    db.create_funnel(site_id, name, &bad_steps),
+                    Err(FunnelError::Invalid(_))
+                ),
+                "case: {name:?}"
+            );
+        }
+
+        // Funnels are scoped to their site when deleting.
+        assert!(!db.delete_funnel(other_id, first.id).unwrap());
+        assert!(db.delete_funnel(site_id, first.id).unwrap());
+        assert!(!db.delete_funnel(site_id, first.id).unwrap());
+        let remaining = db.list_funnels(site_id).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, second.id);
+
+        // Deleting a site cascades to its funnels.
+        {
+            let conn = db.lock().unwrap();
+            conn.execute("DELETE FROM sites WHERE id = ?1", params![site_id])
+                .unwrap();
+        }
+        assert!(db.list_funnels(site_id).unwrap().is_empty());
+        assert_eq!(db.list_funnels(other_id).unwrap().len(), 1);
     }
 
     #[test]
@@ -739,7 +1223,7 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v1_database_to_v2_idempotently() {
+    fn migrates_v1_database_to_latest_idempotently() {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("v1.db");
         {
@@ -768,6 +1252,92 @@ mod tests {
             )
             .unwrap();
         assert_eq!(goals_table, 1);
+        let funnels_table: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'funnels'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(funnels_table, 1);
+    }
+
+    #[test]
+    fn migrates_v2_database_to_v3_idempotently() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("v2.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(SCHEMA_V2).unwrap();
+            conn.execute_batch(
+                "INSERT INTO sites (site_id, name, domain, created_at) \
+                 VALUES ('ps_v2site', 'Legacy', 'legacy.example', '2025-01-01T00:00:00Z'); \
+                 INSERT INTO goals (site_id, name, kind, target, created_at) \
+                 VALUES (1, 'Legacy goal', 'event', 'signup', '2025-01-01T00:00:00Z'); \
+                 INSERT OR IGNORE INTO settings (key, value) \
+                 VALUES ('visitor_secret', lower(hex(randomblob(32)))); \
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+            let funnels_table: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'funnels'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(funnels_table, 0);
+        }
+
+        let db = Database::open(&path).unwrap();
+        // Re-running migrations on an up-to-date database is a no-op.
+        db.migrate().unwrap();
+        let version: i64 = {
+            let conn = db.lock().unwrap();
+            conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(version, 3);
+        assert_eq!(version, SCHEMA_VERSION);
+
+        // Existing v2 data survives the migration and funnels work afterwards.
+        assert_eq!(db.list_sites().unwrap().len(), 1);
+        assert_eq!(db.list_goals(1).unwrap().len(), 1);
+        assert_eq!(db.list_goals(1).unwrap()[0].name, "Legacy goal");
+
+        let steps = vec![
+            FunnelStep {
+                kind: "event".to_string(),
+                target: "signup".to_string(),
+            },
+            FunnelStep {
+                kind: "path".to_string(),
+                target: "/thanks".to_string(),
+            },
+        ];
+        let funnel = db.create_funnel(1, "Migrated", &steps).unwrap();
+        assert_eq!(db.list_funnels(1).unwrap(), vec![funnel]);
+
+        let conn = db.lock().unwrap();
+        let index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'index' AND name = 'idx_funnels_site'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1);
+        let unique_index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_index_list('funnels') WHERE \"unique\" = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unique_index, 1);
     }
 
     #[test]
