@@ -89,6 +89,17 @@ pub struct TopEvent {
     pub count: i64,
 }
 
+/// A goal together with its conversions and session conversion rate for a range.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GoalStat {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub target: String,
+    pub conversions: i64,
+    pub conversion_rate: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StatsResponse {
     pub totals: Totals,
@@ -96,6 +107,7 @@ pub struct StatsResponse {
     pub top_pages: Vec<TopPage>,
     pub top_referrers: Vec<TopReferrer>,
     pub top_events: Vec<TopEvent>,
+    pub goals: Vec<GoalStat>,
 }
 
 /// Current UTC date; all day buckets and default ranges use UTC.
@@ -313,13 +325,107 @@ pub fn compute_stats(
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
 
+    let goals = goal_stats_with_sessions(conn, site_internal_id, &from, &to, sessions)?;
+
     Ok(StatsResponse {
         totals,
         series,
         top_pages,
         top_referrers,
         top_events,
+        goals,
     })
+}
+
+/// Compute conversions and conversion rates for every goal of a site in a range.
+///
+/// * `conversions` counts matching events in range (`type = 'event' AND
+///   name = target` for `event` goals, or `type = 'pageview' AND path = target`
+///   for `path` goals).
+/// * `conversion_rate` is the share (0.0–1.0, rounded to 4 decimal places) of
+///   sessions in range that contain at least one matching event. It is `0.0`
+///   when there are no sessions in range.
+pub fn compute_goal_stats(
+    conn: &Connection,
+    site_internal_id: i64,
+    range: &DateRange,
+) -> rusqlite::Result<Vec<GoalStat>> {
+    let from = range.from_string();
+    let to = range.to_string_value();
+    let sessions: i64 = conn.query_row(
+        "SELECT COUNT(DISTINCT session_id)
+         FROM events
+         WHERE site_id = ?1 AND day >= ?2 AND day <= ?3",
+        params![site_internal_id, &from, &to],
+        |row| row.get(0),
+    )?;
+    goal_stats_with_sessions(conn, site_internal_id, &from, &to, sessions)
+}
+
+fn goal_stats_with_sessions(
+    conn: &Connection,
+    site_internal_id: i64,
+    from: &str,
+    to: &str,
+    sessions: i64,
+) -> rusqlite::Result<Vec<GoalStat>> {
+    let goals = {
+        let mut stmt = conn.prepare(
+            "SELECT id, name, kind, target
+             FROM goals
+             WHERE site_id = ?1
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![site_internal_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let mut stats = Vec::with_capacity(goals.len());
+    for (id, name, kind, target) in goals {
+        let (conversions, matched_sessions): (i64, i64) = match kind.as_str() {
+            "event" => conn.query_row(
+                "SELECT COUNT(*), COUNT(DISTINCT session_id)
+                 FROM events
+                 WHERE site_id = ?1 AND day >= ?2 AND day <= ?3
+                   AND type = 'event' AND name = ?4",
+                params![site_internal_id, from, to, &target],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?,
+            "path" => conn.query_row(
+                "SELECT COUNT(*), COUNT(DISTINCT session_id)
+                 FROM events
+                 WHERE site_id = ?1 AND day >= ?2 AND day <= ?3
+                   AND type = 'pageview' AND path = ?4",
+                params![site_internal_id, from, to, &target],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?,
+            _ => (0, 0),
+        };
+
+        let conversion_rate = if sessions > 0 {
+            ((matched_sessions as f64 / sessions as f64) * 10_000.0).round() / 10_000.0
+        } else {
+            0.0
+        };
+
+        stats.push(GoalStat {
+            id,
+            name,
+            kind,
+            target,
+            conversions,
+            conversion_rate,
+        });
+    }
+
+    Ok(stats)
 }
 
 #[cfg(test)]
@@ -561,6 +667,7 @@ mod tests {
                 count: 1,
             }]
         );
+        assert!(stats.goals.is_empty());
 
         // Two-day range: pageviews 4, 3 sessions, two of them with one pageview.
         let two_day_range = DateRange {
@@ -647,5 +754,295 @@ mod tests {
         assert!(stats.top_pages.is_empty());
         assert!(stats.top_referrers.is_empty());
         assert!(stats.top_events.is_empty());
+        assert!(stats.goals.is_empty());
+    }
+
+    #[test]
+    fn computes_goal_conversions_and_rates_for_event_and_path_goals() {
+        let db = Database::open_in_memory().unwrap();
+        let site = db.create_site("Goals", "goals.example").unwrap();
+        let internal_id = db.find_site(&site.site_id).unwrap().unwrap().id;
+
+        let signup = db
+            .create_goal(internal_id, "Signup", "event", "signup")
+            .unwrap();
+        let other = db
+            .create_goal(internal_id, "Other event", "event", "other")
+            .unwrap();
+        let pricing = db
+            .create_goal(internal_id, "Pricing page", "path", "/pricing")
+            .unwrap();
+        let missing = db
+            .create_goal(internal_id, "Missing", "event", "does_not_exist")
+            .unwrap();
+
+        let events = vec![
+            // Day 1, session_1: pricing pageview + signup event.
+            event(
+                "pageview",
+                None,
+                "/",
+                "visitor_a",
+                "session_1",
+                "2026-01-10",
+                None,
+                None,
+            ),
+            event(
+                "pageview",
+                None,
+                "/pricing",
+                "visitor_a",
+                "session_1",
+                "2026-01-10",
+                None,
+                None,
+            ),
+            event(
+                "event",
+                Some("signup"),
+                "/",
+                "visitor_a",
+                "session_1",
+                "2026-01-10",
+                None,
+                None,
+            ),
+            // Day 1, session_2: signup event + pricing pageview.
+            event(
+                "pageview",
+                None,
+                "/",
+                "visitor_b",
+                "session_2",
+                "2026-01-10",
+                None,
+                None,
+            ),
+            event(
+                "event",
+                Some("signup"),
+                "/pricing",
+                "visitor_b",
+                "session_2",
+                "2026-01-10",
+                None,
+                None,
+            ),
+            event(
+                "pageview",
+                None,
+                "/pricing",
+                "visitor_b",
+                "session_2",
+                "2026-01-10",
+                None,
+                None,
+            ),
+            // Day 1, session_3: unrelated event only.
+            event(
+                "event",
+                Some("other"),
+                "/",
+                "visitor_c",
+                "session_3",
+                "2026-01-10",
+                None,
+                None,
+            ),
+            // Day 2, session_4: pricing pageview + signup event.
+            event(
+                "pageview",
+                None,
+                "/pricing",
+                "visitor_d",
+                "session_4",
+                "2026-01-11",
+                None,
+                None,
+            ),
+            event(
+                "event",
+                Some("signup"),
+                "/pricing",
+                "visitor_d",
+                "session_4",
+                "2026-01-11",
+                None,
+                None,
+            ),
+            // Outside the main range, single session.
+            event(
+                "pageview",
+                None,
+                "/pricing",
+                "visitor_e",
+                "session_5",
+                "2026-02-01",
+                None,
+                None,
+            ),
+            event(
+                "event",
+                Some("signup"),
+                "/pricing",
+                "visitor_e",
+                "session_5",
+                "2026-02-01",
+                None,
+                None,
+            ),
+        ];
+        for item in &events {
+            db.insert_event(internal_id, item).unwrap();
+        }
+
+        let conn = db.lock().unwrap();
+
+        let day1 = DateRange {
+            from: date("2026-01-10"),
+            to: date("2026-01-10"),
+            today: date("2026-12-21"),
+        };
+        let stats = compute_stats(&conn, internal_id, &day1).unwrap();
+        assert_eq!(
+            stats.goals,
+            vec![
+                GoalStat {
+                    id: signup.id,
+                    name: "Signup".to_string(),
+                    kind: "event".to_string(),
+                    target: "signup".to_string(),
+                    conversions: 2,
+                    conversion_rate: 0.6667,
+                },
+                GoalStat {
+                    id: other.id,
+                    name: "Other event".to_string(),
+                    kind: "event".to_string(),
+                    target: "other".to_string(),
+                    conversions: 1,
+                    conversion_rate: 0.3333,
+                },
+                GoalStat {
+                    id: pricing.id,
+                    name: "Pricing page".to_string(),
+                    kind: "path".to_string(),
+                    target: "/pricing".to_string(),
+                    conversions: 2,
+                    conversion_rate: 0.6667,
+                },
+                GoalStat {
+                    id: missing.id,
+                    name: "Missing".to_string(),
+                    kind: "event".to_string(),
+                    target: "does_not_exist".to_string(),
+                    conversions: 0,
+                    conversion_rate: 0.0,
+                },
+            ]
+        );
+        assert_eq!(
+            compute_goal_stats(&conn, internal_id, &day1).unwrap(),
+            stats.goals
+        );
+
+        let two_days = DateRange {
+            from: date("2026-01-10"),
+            to: date("2026-01-11"),
+            today: date("2026-12-21"),
+        };
+        let stats = compute_stats(&conn, internal_id, &two_days).unwrap();
+        let signup_stat = stats
+            .goals
+            .iter()
+            .find(|goal| goal.id == signup.id)
+            .unwrap();
+        assert_eq!(signup_stat.conversions, 3);
+        assert_eq!(signup_stat.conversion_rate, 0.75);
+        let pricing_stat = stats
+            .goals
+            .iter()
+            .find(|goal| goal.id == pricing.id)
+            .unwrap();
+        assert_eq!(pricing_stat.conversions, 3);
+        assert_eq!(pricing_stat.conversion_rate, 0.75);
+
+        let day2 = DateRange {
+            from: date("2026-01-11"),
+            to: date("2026-01-11"),
+            today: date("2026-12-21"),
+        };
+        let stats = compute_stats(&conn, internal_id, &day2).unwrap();
+        assert_eq!(stats.goals[0].conversions, 1);
+        assert_eq!(stats.goals[0].conversion_rate, 1.0);
+        assert_eq!(stats.goals[2].conversions, 1);
+        assert_eq!(stats.goals[2].conversion_rate, 1.0);
+
+        let february = DateRange {
+            from: date("2026-02-01"),
+            to: date("2026-02-01"),
+            today: date("2026-12-21"),
+        };
+        let stats = compute_stats(&conn, internal_id, &february).unwrap();
+        assert_eq!(stats.goals[0].conversions, 1);
+        assert_eq!(stats.goals[0].conversion_rate, 1.0);
+        assert_eq!(stats.goals[1].conversions, 0);
+        assert_eq!(stats.goals[1].conversion_rate, 0.0);
+    }
+
+    #[test]
+    fn goal_conversions_respect_date_range_and_zero_sessions() {
+        let db = Database::open_in_memory().unwrap();
+        let site = db.create_site("Empty", "empty.example").unwrap();
+        let internal_id = db.find_site(&site.site_id).unwrap().unwrap().id;
+        let goal = db
+            .create_goal(internal_id, "Signup", "event", "signup")
+            .unwrap();
+
+        db.insert_event(
+            internal_id,
+            &event(
+                "event",
+                Some("signup"),
+                "/",
+                "visitor_a",
+                "session_1",
+                "2026-01-10",
+                None,
+                None,
+            ),
+        )
+        .unwrap();
+        let conn = db.lock().unwrap();
+
+        // Range with no events: zero conversions and 0.0 rate (no division by zero).
+        let empty_range = DateRange {
+            from: date("2026-01-12"),
+            to: date("2026-01-13"),
+            today: date("2026-12-21"),
+        };
+        let stats = compute_stats(&conn, internal_id, &empty_range).unwrap();
+        assert_eq!(
+            stats.goals,
+            vec![GoalStat {
+                id: goal.id,
+                name: "Signup".to_string(),
+                kind: "event".to_string(),
+                target: "signup".to_string(),
+                conversions: 0,
+                conversion_rate: 0.0,
+            }]
+        );
+
+        // Range containing the event counts it for a single-session site.
+        let event_range = DateRange {
+            from: date("2026-01-10"),
+            to: date("2026-01-10"),
+            today: date("2026-12-21"),
+        };
+        let stats = compute_stats(&conn, internal_id, &event_range).unwrap();
+        assert_eq!(stats.goals[0].conversions, 1);
+        assert_eq!(stats.goals[0].conversion_rate, 1.0);
     }
 }
