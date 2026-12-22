@@ -7,11 +7,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::rejection::{FormRejection, JsonRejection};
+use axum::extract::{DefaultBodyLimit, Form, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
-use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use maud::{html, Markup, PreEscaped, DOCTYPE};
 use serde::Deserialize;
@@ -20,9 +20,11 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 
 use crate::config::Config;
-use crate::db::{normalize_site_fields, Database, Site};
+use crate::db::{normalize_site_fields, Database, GoalError, Site};
 use crate::ingest::{self, MAX_EVENT_BODY_BYTES};
-use crate::stats::{self, DateRange, StatsQuery, StatsResponse, TopEvent, TopPage, TopReferrer};
+use crate::stats::{
+    self, DateRange, GoalStat, StatsQuery, StatsResponse, TopEvent, TopPage, TopReferrer,
+};
 use crate::tracker;
 
 const CORS_MAX_AGE_SECS: u64 = 86_400;
@@ -70,6 +72,14 @@ pub fn router(state: AppState) -> Result<Router> {
         .route("/api/event", post(ingest::ingest_event))
         .route("/api/sites", get(api_list_sites).post(api_create_site))
         .route("/api/sites/{site_id}/stats", get(api_site_stats))
+        .route(
+            "/api/sites/{site_id}/goals",
+            get(api_list_goals).post(api_create_goal),
+        )
+        .route(
+            "/api/sites/{site_id}/goals/{goal_id}",
+            delete(api_delete_goal),
+        )
         .layer(cors)
         .with_state(state.clone());
 
@@ -78,6 +88,11 @@ pub fn router(state: AppState) -> Result<Router> {
         .route("/pulse.js", get(tracker::pulse_js))
         .route("/", get(index_page))
         .route("/sites/{site_id}", get(dashboard_page))
+        .route("/sites/{site_id}/goals", post(ui_create_goal))
+        .route(
+            "/sites/{site_id}/goals/{goal_id}/delete",
+            post(ui_delete_goal),
+        )
         .fallback(not_found)
         .with_state(state)
         .merge(api)
@@ -106,7 +121,7 @@ pub fn cors_layer(config: &Config) -> Result<CorsLayer> {
 
     Ok(CorsLayer::new()
         .allow_origin(allow_origin)
-        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
         .allow_headers([
             header::CONTENT_TYPE,
             header::AUTHORIZATION,
@@ -289,6 +304,124 @@ pub async fn api_site_stats(
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct GoalRequest {
+    pub name: String,
+    pub kind: String,
+    pub target: String,
+}
+
+fn goal_error_message(err: &GoalError) -> String {
+    err.message()
+}
+
+/// `GET /api/sites/{site_id}/goals?from=YYYY-MM-DD&to=YYYY-MM-DD`
+///
+/// Admin-protected like `/api/sites`. Returns every goal with conversions and
+/// conversion rate for the requested range (default: last 30 days).
+pub async fn api_list_goals(
+    State(state): State<AppState>,
+    Path(site_id): Path<String>,
+    Query(query): Query<StatsQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let record = match state.db.find_site(&site_id) {
+        Ok(Some(record)) => record,
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "site not found"),
+        Err(err) => return internal_error("failed to look up site", err),
+    };
+
+    let range = match stats::resolve_range(&query, stats::today_utc()) {
+        Ok(range) => range,
+        Err(message) => return api_error(StatusCode::BAD_REQUEST, message),
+    };
+
+    let goals = {
+        let conn = match state.db.lock() {
+            Ok(conn) => conn,
+            Err(err) => return internal_error("failed to lock database", err),
+        };
+        stats::compute_goal_stats(&conn, record.id, &range)
+    };
+
+    match goals {
+        Ok(goals) => Json(goals).into_response(),
+        Err(err) => internal_error("failed to compute goal stats", err),
+    }
+}
+
+/// `POST /api/sites/{site_id}/goals` with JSON `{ name, kind, target }`.
+///
+/// Admin-protected like `/api/sites`. Returns 201 with the created goal, 400 on
+/// validation errors and 409 when a goal with the same name already exists.
+pub async fn api_create_goal(
+    State(state): State<AppState>,
+    Path(site_id): Path<String>,
+    headers: HeaderMap,
+    payload: Result<Json<GoalRequest>, JsonRejection>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let record = match state.db.find_site(&site_id) {
+        Ok(Some(record)) => record,
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "site not found"),
+        Err(err) => return internal_error("failed to look up site", err),
+    };
+
+    let Json(request) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid JSON body: {}", rejection.body_text()),
+            );
+        }
+    };
+
+    match state
+        .db
+        .create_goal(record.id, &request.name, &request.kind, &request.target)
+    {
+        Ok(goal) => (StatusCode::CREATED, Json(goal)).into_response(),
+        Err(err @ GoalError::Invalid(_)) => {
+            api_error(StatusCode::BAD_REQUEST, goal_error_message(&err))
+        }
+        Err(err @ GoalError::DuplicateName) => {
+            api_error(StatusCode::CONFLICT, goal_error_message(&err))
+        }
+        Err(GoalError::Database(err)) => internal_error("failed to create goal", err),
+    }
+}
+
+/// `DELETE /api/sites/{site_id}/goals/{goal_id}`
+///
+/// Admin-protected like `/api/sites`. Returns 204 on success, 404 when the goal
+/// does not exist for the site.
+pub async fn api_delete_goal(
+    State(state): State<AppState>,
+    Path((site_id, goal_id)): Path<(String, i64)>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let record = match state.db.find_site(&site_id) {
+        Ok(Some(record)) => record,
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "site not found"),
+        Err(err) => return internal_error("failed to look up site", err),
+    };
+
+    match state.db.delete_goal(record.id, goal_id) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => api_error(StatusCode::NOT_FOUND, "goal not found"),
+        Err(err) => internal_error("failed to delete goal", err),
+    }
+}
+
 async fn not_found(uri: Uri) -> Response {
     if uri.path().starts_with("/api/") {
         return api_error(StatusCode::NOT_FOUND, "not found");
@@ -310,6 +443,47 @@ async fn not_found(uri: Uri) -> Response {
 // ---------------------------------------------------------------------------
 // UI handlers
 // ---------------------------------------------------------------------------
+
+fn site_not_found_response(site_id: &str) -> Response {
+    let body = page(
+        "Site not found",
+        html! {
+            section class="error-page" {
+                p class="eyebrow" { "404" }
+                h1 { "Site not found" }
+                p class="error-lead" {
+                    "No site with ID " code { (site_id) } " is registered in this PulseDock instance."
+                }
+                a class="btn btn-link" href="/" { "← Back to sites" }
+            }
+        },
+    );
+    html_response(StatusCode::NOT_FOUND, body)
+}
+
+fn ui_error_response(
+    status: StatusCode,
+    title: &str,
+    message: &str,
+    back_href: Option<&str>,
+) -> Response {
+    let body = page(
+        title,
+        html! {
+            section class="error-page" {
+                p class="eyebrow" { (status.as_u16()) }
+                h1 { (title) }
+                p class="error-lead" { (message) }
+                @if let Some(href) = back_href {
+                    a class="btn btn-link" href=(href) { "← Back to dashboard" }
+                } @else {
+                    a class="btn btn-link" href="/" { "← Back to sites" }
+                }
+            }
+        },
+    );
+    html_response(status, body)
+}
 
 /// `GET /` — read-only list of sites.
 pub async fn index_page(State(state): State<AppState>) -> Response {
@@ -336,22 +510,7 @@ pub async fn dashboard_page(
 
     let record = match state.db.find_site(&site_id) {
         Ok(Some(record)) => record,
-        Ok(None) => {
-            let body = page(
-                "Site not found",
-                html! {
-                    section class="error-page" {
-                        p class="eyebrow" { "404" }
-                        h1 { "Site not found" }
-                        p class="error-lead" {
-                            "No site with ID " code { (site_id) } " is registered in this PulseDock instance."
-                        }
-                        a class="btn btn-link" href="/" { "← Back to sites" }
-                    }
-                },
-            );
-            return html_response(StatusCode::NOT_FOUND, body);
-        }
+        Ok(None) => return site_not_found_response(&site_id),
         Err(err) => {
             tracing::error!(error = %err, "failed to look up site for dashboard");
             return html_response(
@@ -410,13 +569,149 @@ pub async fn dashboard_page(
     );
 
     let title = format!("{} — dashboard", record.site.name);
+    let can_manage_goals = state.admin_token.is_none();
     html_response(
         StatusCode::OK,
         page(
             &title,
-            render_dashboard(&record.site, &stats, &range, &base_url, notice.as_deref()),
+            render_dashboard(
+                &record.site,
+                &stats,
+                &range,
+                &base_url,
+                notice.as_deref(),
+                can_manage_goals,
+            ),
         ),
     )
+}
+
+/// `POST /sites/{site_id}/goals` — server-rendered goal form (urlencoded).
+///
+/// The dashboard UI is public read-only. Goal management forms are therefore
+/// enabled only when no admin token is configured (development/open mode).
+/// With an admin token configured, goals are managed through the admin JSON API
+/// and this route returns 403.
+pub async fn ui_create_goal(
+    State(state): State<AppState>,
+    Path(site_id): Path<String>,
+    payload: Result<Form<GoalRequest>, FormRejection>,
+) -> Response {
+    if state.admin_token.is_some() {
+        return ui_error_response(
+            StatusCode::FORBIDDEN,
+            "Goal management is locked",
+            "An admin token is configured. Use the admin API (POST /api/sites/{site_id}/goals) with the token to add goals.",
+            None,
+        );
+    }
+    let record = match state.db.find_site(&site_id) {
+        Ok(Some(record)) => record,
+        Ok(None) => return site_not_found_response(&site_id),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to look up site for goal form");
+            return ui_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Something went wrong",
+                "Failed to load the site.",
+                None,
+            );
+        }
+    };
+
+    let Form(request) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => {
+            let dashboard = format!("/sites/{site_id}");
+            return ui_error_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid goal",
+                &rejection.body_text(),
+                Some(&dashboard),
+            );
+        }
+    };
+
+    match state
+        .db
+        .create_goal(record.id, &request.name, &request.kind, &request.target)
+    {
+        Ok(_) => Redirect::to(&format!("/sites/{site_id}")).into_response(),
+        Err(err @ (GoalError::Invalid(_) | GoalError::DuplicateName)) => {
+            let status = if matches!(err, GoalError::DuplicateName) {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            let message = goal_error_message(&err);
+            let dashboard = format!("/sites/{site_id}");
+            ui_error_response(status, "Goal not added", &message, Some(&dashboard))
+        }
+        Err(GoalError::Database(err)) => {
+            tracing::error!(error = %err, "failed to create goal from UI form");
+            let dashboard = format!("/sites/{site_id}");
+            ui_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Something went wrong",
+                "Failed to save the goal.",
+                Some(&dashboard),
+            )
+        }
+    }
+}
+
+/// `POST /sites/{site_id}/goals/{goal_id}/delete` — server-rendered delete form.
+///
+/// Same access model as [`ui_create_goal`]: enabled only when no admin token is
+/// configured.
+pub async fn ui_delete_goal(
+    State(state): State<AppState>,
+    Path((site_id, goal_id)): Path<(String, i64)>,
+) -> Response {
+    if state.admin_token.is_some() {
+        return ui_error_response(
+            StatusCode::FORBIDDEN,
+            "Goal management is locked",
+            "An admin token is configured. Use the admin API (DELETE /api/sites/{site_id}/goals/{goal_id}) with the token to delete goals.",
+            None,
+        );
+    }
+    let record = match state.db.find_site(&site_id) {
+        Ok(Some(record)) => record,
+        Ok(None) => return site_not_found_response(&site_id),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to look up site for goal delete");
+            return ui_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Something went wrong",
+                "Failed to load the site.",
+                None,
+            );
+        }
+    };
+
+    match state.db.delete_goal(record.id, goal_id) {
+        Ok(true) => Redirect::to(&format!("/sites/{site_id}")).into_response(),
+        Ok(false) => {
+            let dashboard = format!("/sites/{site_id}");
+            ui_error_response(
+                StatusCode::NOT_FOUND,
+                "Goal not found",
+                "The goal does not exist for this site.",
+                Some(&dashboard),
+            )
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "failed to delete goal from UI form");
+            let dashboard = format!("/sites/{site_id}");
+            ui_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Something went wrong",
+                "Failed to delete the goal.",
+                Some(&dashboard),
+            )
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -947,6 +1242,77 @@ code, pre, .mono {
 .top-referrers .rank-fill { background: linear-gradient(90deg, var(--signal), #f2a37e); }
 .top-events .rank-fill { background: linear-gradient(90deg, #3f5d8c, #7c9bc9); }
 .panel-empty { margin: 6px 0 0; color: var(--muted); font-size: 0.86rem; }
+.goals-panel { margin-bottom: 16px; }
+.goals-table-wrap { overflow-x: auto; }
+.goals-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.86rem;
+}
+.goals-table th, .goals-table td {
+  text-align: left;
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: middle;
+}
+.goals-table th {
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.goals-table th.num, .goals-table td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.goals-table tbody tr:last-child td { border-bottom: 0; }
+.goals-table code {
+  font-size: 0.78rem;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 1px 5px;
+}
+.goal-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+.goal-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 140px;
+  min-width: 0;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.goal-form input, .goal-form select {
+  font: inherit;
+  font-size: 0.86rem;
+  font-weight: 500;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--ink);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 9px;
+  min-width: 0;
+  max-width: 100%;
+}
+.inline-form { margin: 0; display: inline; }
+.btn-small { padding: 5px 10px; font-size: 0.75rem; }
+.btn-danger { background: var(--signal); }
+.btn-danger:hover { background: #c95f2e; }
 .install {
   display: grid;
   grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
@@ -1014,6 +1380,7 @@ code, pre, .mono {
   .range-form label { flex: 1 1 120px; }
   .range-form input[type="date"] { width: 100%; }
   .range-form .btn { width: 100%; }
+  .goal-form .btn { width: 100%; }
   .panel { padding: 18px; }
   .chart .axis-label { display: none; }
   .chart .chart-empty { font-size: 26px; }
@@ -1126,6 +1493,7 @@ fn render_dashboard(
     range: &DateRange,
     base_url: &str,
     notice: Option<&str>,
+    can_manage_goals: bool,
 ) -> Markup {
     let from = range.from_string();
     let to = range.to_string_value();
@@ -1218,6 +1586,8 @@ fn render_dashboard(
             (render_top_referrers(&stats.top_referrers))
             (render_top_events(&stats.top_events))
         }
+
+        (render_goals(site, &stats.goals, can_manage_goals))
 
         section class="panel install" aria-labelledby="install-title" {
             div class="install-copy" {
@@ -1401,6 +1771,85 @@ fn render_top_events(items: &[TopEvent]) -> Markup {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+fn render_goals(site: &Site, goals: &[GoalStat], can_manage_goals: bool) -> Markup {
+    let goals_action = format!("/sites/{}/goals", site.site_id);
+    html! {
+        section class="panel goals-panel" aria-labelledby="goals-title" {
+            div class="panel-head" {
+                div {
+                    p class="eyebrow" { "CONVERSIONS" }
+                    h2 id="goals-title" { "Goals" }
+                }
+                span class="panel-note" { "conversions in selected period" }
+            }
+            @if goals.is_empty() {
+                p class="panel-empty" {
+                    "No goals configured yet. Define an event name or a page path to track conversions."
+                }
+            } @else {
+                div class="goals-table-wrap" {
+                    table class="goals-table" {
+                        thead {
+                            tr {
+                                th scope="col" { "Name" }
+                                th scope="col" { "Kind" }
+                                th scope="col" { "Target" }
+                                th scope="col" class="num" { "Conversions" }
+                                th scope="col" class="num" { "Rate" }
+                                @if can_manage_goals {
+                                    th scope="col" { "Actions" }
+                                }
+                            }
+                        }
+                        tbody {
+                            @for goal in goals {
+                                tr {
+                                    td { (goal.name) }
+                                    td { code { (goal.kind) } }
+                                    td class="mono" { (goal.target) }
+                                    td class="num" { (format_number(goal.conversions)) }
+                                    td class="num" { (format_percent(goal.conversion_rate)) }
+                                    @if can_manage_goals {
+                                        td {
+                                            form class="inline-form" method="post" action=(format!("/sites/{}/goals/{}/delete", site.site_id, goal.id)) {
+                                                button type="submit" class="btn btn-small btn-danger" { "Delete" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            @if can_manage_goals {
+                form class="goal-form" method="post" action=(goals_action) {
+                    label {
+                        span { "Name" }
+                        input type="text" name="name" maxlength="64" required placeholder="Signup";
+                    }
+                    label {
+                        span { "Kind" }
+                        select name="kind" {
+                            option value="event" { "event" }
+                            option value="path" { "path" }
+                        }
+                    }
+                    label {
+                        span { "Target" }
+                        input type="text" name="target" required placeholder="/pricing or signup";
+                    }
+                    button type="submit" class="btn" { "Add goal" }
+                }
+            } @else {
+                p class="panel-note" {
+                    "Goal management is locked because an admin token is configured. Use the admin API with the token to add or delete goals."
                 }
             }
         }
