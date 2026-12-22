@@ -1,0 +1,651 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 juzorei
+
+//! Aggregation queries, date-range handling and the JSON stats response model.
+
+use std::collections::HashMap;
+
+use chrono::{Duration, NaiveDate, Utc};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_RANGE_DAYS: i64 = 30;
+pub const MAX_RANGE_DAYS: i64 = 3660;
+pub const TOP_LIMIT: i64 = 10;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct StatsQuery {
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DateRange {
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+    pub today: NaiveDate,
+}
+
+impl DateRange {
+    pub fn from_string(&self) -> String {
+        format_day(self.from)
+    }
+
+    pub fn to_string_value(&self) -> String {
+        format_day(self.to)
+    }
+
+    pub fn days(&self) -> i64 {
+        (self.to - self.from).num_days() + 1
+    }
+
+    /// Range for the last `days` days ending today (inclusive).
+    pub fn last_days(today: NaiveDate, days: i64) -> Self {
+        Self {
+            from: today - Duration::days(days - 1),
+            to: today,
+            today,
+        }
+    }
+
+    pub fn is_last_days(&self, days: i64) -> bool {
+        self.from == self.today - Duration::days(days - 1) && self.to == self.today
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Totals {
+    pub pageviews: i64,
+    pub visitors: i64,
+    pub sessions: i64,
+    pub bounce_rate: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SeriesPoint {
+    pub day: String,
+    pub pageviews: i64,
+    pub visitors: i64,
+    pub sessions: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TopPage {
+    pub path: String,
+    pub pageviews: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TopReferrer {
+    pub referrer: String,
+    pub pageviews: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TopEvent {
+    pub name: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StatsResponse {
+    pub totals: Totals,
+    pub series: Vec<SeriesPoint>,
+    pub top_pages: Vec<TopPage>,
+    pub top_referrers: Vec<TopReferrer>,
+    pub top_events: Vec<TopEvent>,
+}
+
+/// Current UTC date; all day buckets and default ranges use UTC.
+pub fn today_utc() -> NaiveDate {
+    Utc::now().date_naive()
+}
+
+pub fn format_day(date: NaiveDate) -> String {
+    date.format("%Y-%m-%d").to_string()
+}
+
+/// Resolve `from`/`to` query parameters into a validated inclusive date range.
+///
+/// Defaults: the last 30 days ending today. When only `to` is supplied, `from`
+/// is 29 days earlier; when only `from` is supplied, `to` is today.
+pub fn resolve_range(query: &StatsQuery, today: NaiveDate) -> Result<DateRange, String> {
+    let from = match query.from.as_deref() {
+        Some(value) => Some(parse_day("from", value)?),
+        None => None,
+    };
+    let to = match query.to.as_deref() {
+        Some(value) => Some(parse_day("to", value)?),
+        None => None,
+    };
+
+    let (from, to) = match (from, to) {
+        (None, None) => (today - Duration::days(DEFAULT_RANGE_DAYS - 1), today),
+        (Some(from), None) => (from, today),
+        (None, Some(to)) => (to - Duration::days(DEFAULT_RANGE_DAYS - 1), to),
+        (Some(from), Some(to)) => (from, to),
+    };
+
+    if from > to {
+        return Err("'from' must not be later than 'to'".to_string());
+    }
+    let days = (to - from).num_days() + 1;
+    if days > MAX_RANGE_DAYS {
+        return Err(format!(
+            "date range is too large; maximum is {MAX_RANGE_DAYS} days"
+        ));
+    }
+
+    Ok(DateRange { from, to, today })
+}
+
+fn parse_day(field: &str, value: &str) -> Result<NaiveDate, String> {
+    let trimmed = value.trim();
+    let bytes = trimmed.as_bytes();
+    let shape_ok = bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit());
+    if !shape_ok {
+        return Err(format!("invalid '{field}': expected YYYY-MM-DD"));
+    }
+    NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
+        .map_err(|_| format!("invalid '{field}': expected a real date in YYYY-MM-DD format"))
+}
+
+/// Compute totals, a zero-filled daily series and top lists for one site.
+///
+/// * `pageviews` counts only `type = 'pageview'` rows.
+/// * `visitors` and `sessions` are distinct counts across all events in range.
+/// * `bounce_rate` is the share (0.0–1.0) of sessions with exactly one pageview.
+/// * top pages/referrers are based on pageviews; top events count `type = 'event'`.
+pub fn compute_stats(
+    conn: &Connection,
+    site_internal_id: i64,
+    range: &DateRange,
+) -> rusqlite::Result<StatsResponse> {
+    let from = range.from_string();
+    let to = range.to_string_value();
+
+    let (pageviews, visitors, sessions): (i64, i64, i64) = conn.query_row(
+        "SELECT
+            COALESCE(SUM(CASE WHEN type = 'pageview' THEN 1 ELSE 0 END), 0),
+            COUNT(DISTINCT visitor_hash),
+            COUNT(DISTINCT session_id)
+         FROM events
+         WHERE site_id = ?1 AND day >= ?2 AND day <= ?3",
+        params![site_internal_id, &from, &to],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+
+    let bounce_sessions: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM (
+            SELECT session_id
+            FROM events
+            WHERE site_id = ?1 AND day >= ?2 AND day <= ?3
+            GROUP BY session_id
+            HAVING SUM(CASE WHEN type = 'pageview' THEN 1 ELSE 0 END) = 1
+         )",
+        params![site_internal_id, &from, &to],
+        |row| row.get(0),
+    )?;
+
+    let bounce_rate = if sessions > 0 {
+        ((bounce_sessions as f64 / sessions as f64) * 10_000.0).round() / 10_000.0
+    } else {
+        0.0
+    };
+
+    let totals = Totals {
+        pageviews,
+        visitors,
+        sessions,
+        bounce_rate,
+    };
+
+    let mut by_day: HashMap<String, (i64, i64, i64)> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT
+                day,
+                COALESCE(SUM(CASE WHEN type = 'pageview' THEN 1 ELSE 0 END), 0),
+                COUNT(DISTINCT visitor_hash),
+                COUNT(DISTINCT session_id)
+             FROM events
+             WHERE site_id = ?1 AND day >= ?2 AND day <= ?3
+             GROUP BY day
+             ORDER BY day ASC",
+        )?;
+        let rows = stmt.query_map(params![site_internal_id, &from, &to], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (day, day_pageviews, day_visitors, day_sessions) = row?;
+            by_day.insert(day, (day_pageviews, day_visitors, day_sessions));
+        }
+    }
+
+    let mut series = Vec::with_capacity(range.days() as usize);
+    let mut current = range.from;
+    loop {
+        let key = format_day(current);
+        let (day_pageviews, day_visitors, day_sessions) =
+            by_day.get(&key).copied().unwrap_or((0, 0, 0));
+        series.push(SeriesPoint {
+            day: key,
+            pageviews: day_pageviews,
+            visitors: day_visitors,
+            sessions: day_sessions,
+        });
+        if current >= range.to {
+            break;
+        }
+        match current.succ_opt() {
+            Some(next) => current = next,
+            None => break,
+        }
+    }
+
+    let top_pages = {
+        let mut stmt = conn.prepare(
+            "SELECT path, COUNT(*) AS pageviews
+             FROM events
+             WHERE site_id = ?1 AND day >= ?2 AND day <= ?3
+               AND type = 'pageview' AND path IS NOT NULL AND path <> ''
+             GROUP BY path
+             ORDER BY pageviews DESC, path ASC
+             LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(params![site_internal_id, &from, &to, TOP_LIMIT], |row| {
+            Ok(TopPage {
+                path: row.get(0)?,
+                pageviews: row.get(1)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let top_referrers = {
+        let mut stmt = conn.prepare(
+            "SELECT referrer_host, COUNT(*) AS pageviews
+             FROM events
+             WHERE site_id = ?1 AND day >= ?2 AND day <= ?3
+               AND type = 'pageview' AND referrer_host IS NOT NULL AND referrer_host <> ''
+             GROUP BY referrer_host
+             ORDER BY pageviews DESC, referrer_host ASC
+             LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(params![site_internal_id, &from, &to, TOP_LIMIT], |row| {
+            Ok(TopReferrer {
+                referrer: row.get(0)?,
+                pageviews: row.get(1)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let top_events = {
+        let mut stmt = conn.prepare(
+            "SELECT name, COUNT(*) AS count
+             FROM events
+             WHERE site_id = ?1 AND day >= ?2 AND day <= ?3
+               AND type = 'event' AND name IS NOT NULL AND name <> ''
+             GROUP BY name
+             ORDER BY count DESC, name ASC
+             LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(params![site_internal_id, &from, &to, TOP_LIMIT], |row| {
+            Ok(TopEvent {
+                name: row.get(0)?,
+                count: row.get(1)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    Ok(StatsResponse {
+        totals,
+        series,
+        top_pages,
+        top_referrers,
+        top_events,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{Database, NewEvent};
+
+    fn date(value: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(value, "%Y-%m-%d").unwrap()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn event(
+        kind: &str,
+        name: Option<&str>,
+        path: &str,
+        visitor: &str,
+        session: &str,
+        day: &str,
+        referrer: Option<&str>,
+        referrer_host: Option<&str>,
+    ) -> NewEvent {
+        NewEvent {
+            kind: kind.to_string(),
+            name: name.map(str::to_string),
+            url: Some(format!("https://example.com{path}")),
+            path: Some(path.to_string()),
+            referrer: referrer.map(str::to_string),
+            referrer_host: referrer_host.map(str::to_string),
+            title: Some("Example".to_string()),
+            visitor_hash: visitor.to_string(),
+            session_id: session.to_string(),
+            day: day.to_string(),
+            created_at: format!("{day}T12:00:00Z"),
+            device: Some("desktop".to_string()),
+            browser: Some("chrome".to_string()),
+        }
+    }
+
+    #[test]
+    fn resolves_default_and_custom_ranges() {
+        let today = date("2026-12-21");
+
+        let default = resolve_range(&StatsQuery::default(), today).unwrap();
+        assert_eq!(default.from_string(), "2026-11-22");
+        assert_eq!(default.to_string_value(), "2026-12-21");
+        assert_eq!(default.days(), 30);
+
+        let from_only = resolve_range(
+            &StatsQuery {
+                from: Some("2026-12-01".to_string()),
+                to: None,
+            },
+            today,
+        )
+        .unwrap();
+        assert_eq!(from_only.from_string(), "2026-12-01");
+        assert_eq!(from_only.to_string_value(), "2026-12-21");
+
+        let to_only = resolve_range(
+            &StatsQuery {
+                from: None,
+                to: Some("2026-01-31".to_string()),
+            },
+            today,
+        )
+        .unwrap();
+        assert_eq!(to_only.from_string(), "2026-01-02");
+        assert_eq!(to_only.to_string_value(), "2026-01-31");
+        assert_eq!(to_only.days(), 30);
+
+        let custom = resolve_range(
+            &StatsQuery {
+                from: Some("2026-01-10".to_string()),
+                to: Some("2026-01-10".to_string()),
+            },
+            today,
+        )
+        .unwrap();
+        assert_eq!(custom.from_string(), "2026-01-10");
+        assert_eq!(custom.to_string_value(), "2026-01-10");
+        assert_eq!(custom.days(), 1);
+    }
+
+    #[test]
+    fn rejects_invalid_ranges() {
+        let today = date("2026-12-21");
+        let cases: [(Option<&str>, Option<&str>); 6] = [
+            (Some("2026-1-01"), None),
+            (Some("2026-02-30"), None),
+            (Some("2026-13-01"), None),
+            (Some("not-a-date"), None),
+            (Some(""), None),
+            (None, Some("2026-12-32")),
+        ];
+        for (from, to) in cases {
+            let query = StatsQuery {
+                from: from.map(str::to_string),
+                to: to.map(str::to_string),
+            };
+            assert!(
+                resolve_range(&query, today).is_err(),
+                "case: {from:?}..{to:?}"
+            );
+        }
+
+        let reversed = StatsQuery {
+            from: Some("2026-12-10".to_string()),
+            to: Some("2026-12-01".to_string()),
+        };
+        assert!(resolve_range(&reversed, today).is_err());
+
+        let too_large = StatsQuery {
+            from: Some("2000-01-01".to_string()),
+            to: Some("2026-12-21".to_string()),
+        };
+        assert!(resolve_range(&too_large, today).is_err());
+    }
+
+    #[test]
+    fn computes_totals_series_tops_and_bounce_rate() {
+        let db = Database::open_in_memory().unwrap();
+        let site = db.create_site("Example", "example.com").unwrap();
+        let internal_id = db.find_site(&site.site_id).unwrap().unwrap().id;
+
+        let events = vec![
+            event(
+                "pageview",
+                None,
+                "/",
+                "visitor_a",
+                "session_1",
+                "2026-01-10",
+                Some("https://news.example.com/item"),
+                Some("news.example.com"),
+            ),
+            event(
+                "pageview",
+                None,
+                "/pricing",
+                "visitor_a",
+                "session_1",
+                "2026-01-10",
+                None,
+                None,
+            ),
+            event(
+                "pageview",
+                None,
+                "/",
+                "visitor_b",
+                "session_2",
+                "2026-01-10",
+                Some("https://www.google.com/search?q=x"),
+                Some("www.google.com"),
+            ),
+            event(
+                "event",
+                Some("signup"),
+                "/",
+                "visitor_b",
+                "session_2",
+                "2026-01-10",
+                Some("https://www.google.com/search?q=x"),
+                Some("www.google.com"),
+            ),
+            event(
+                "pageview",
+                None,
+                "/",
+                "visitor_c",
+                "session_3",
+                "2026-01-11",
+                None,
+                None,
+            ),
+        ];
+        for item in &events {
+            db.insert_event(internal_id, item).unwrap();
+        }
+
+        let conn = db.lock().unwrap();
+
+        // Single-day range: excludes 2026-01-11.
+        let day_range = DateRange {
+            from: date("2026-01-10"),
+            to: date("2026-01-10"),
+            today: date("2026-12-21"),
+        };
+        let stats = compute_stats(&conn, internal_id, &day_range).unwrap();
+        assert_eq!(
+            stats.totals,
+            Totals {
+                pageviews: 3,
+                visitors: 2,
+                sessions: 2,
+                bounce_rate: 0.5,
+            }
+        );
+        assert_eq!(
+            stats.series,
+            vec![SeriesPoint {
+                day: "2026-01-10".to_string(),
+                pageviews: 3,
+                visitors: 2,
+                sessions: 2,
+            }]
+        );
+        assert_eq!(
+            stats.top_pages,
+            vec![
+                TopPage {
+                    path: "/".to_string(),
+                    pageviews: 2,
+                },
+                TopPage {
+                    path: "/pricing".to_string(),
+                    pageviews: 1,
+                },
+            ]
+        );
+        assert_eq!(
+            stats.top_referrers,
+            vec![
+                TopReferrer {
+                    referrer: "news.example.com".to_string(),
+                    pageviews: 1,
+                },
+                TopReferrer {
+                    referrer: "www.google.com".to_string(),
+                    pageviews: 1,
+                },
+            ]
+        );
+        assert_eq!(
+            stats.top_events,
+            vec![TopEvent {
+                name: "signup".to_string(),
+                count: 1,
+            }]
+        );
+
+        // Two-day range: pageviews 4, 3 sessions, two of them with one pageview.
+        let two_day_range = DateRange {
+            from: date("2026-01-10"),
+            to: date("2026-01-11"),
+            today: date("2026-12-21"),
+        };
+        let stats = compute_stats(&conn, internal_id, &two_day_range).unwrap();
+        assert_eq!(
+            stats.totals,
+            Totals {
+                pageviews: 4,
+                visitors: 3,
+                sessions: 3,
+                bounce_rate: 0.6667,
+            }
+        );
+        assert_eq!(
+            stats.series,
+            vec![
+                SeriesPoint {
+                    day: "2026-01-10".to_string(),
+                    pageviews: 3,
+                    visitors: 2,
+                    sessions: 2,
+                },
+                SeriesPoint {
+                    day: "2026-01-11".to_string(),
+                    pageviews: 1,
+                    visitors: 1,
+                    sessions: 1,
+                },
+            ]
+        );
+
+        // Wider range: 2026-01-09 and 2026-01-12 are zero-filled edge days.
+        let padded_range = DateRange {
+            from: date("2026-01-09"),
+            to: date("2026-01-12"),
+            today: date("2026-12-21"),
+        };
+        let stats = compute_stats(&conn, internal_id, &padded_range).unwrap();
+        assert_eq!(stats.totals.pageviews, 4);
+        assert_eq!(stats.series.len(), 4);
+        assert_eq!(
+            stats.series[0],
+            SeriesPoint {
+                day: "2026-01-09".to_string(),
+                pageviews: 0,
+                visitors: 0,
+                sessions: 0,
+            }
+        );
+        assert_eq!(
+            stats.series[3],
+            SeriesPoint {
+                day: "2026-01-12".to_string(),
+                pageviews: 0,
+                visitors: 0,
+                sessions: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn empty_dataset_returns_zero_totals() {
+        let db = Database::open_in_memory().unwrap();
+        let site = db.create_site("Empty", "empty.example").unwrap();
+        let internal_id = db.find_site(&site.site_id).unwrap().unwrap().id;
+        let conn = db.lock().unwrap();
+        let range = DateRange::last_days(date("2026-12-21"), 7);
+        let stats = compute_stats(&conn, internal_id, &range).unwrap();
+        assert_eq!(
+            stats.totals,
+            Totals {
+                pageviews: 0,
+                visitors: 0,
+                sessions: 0,
+                bounce_rate: 0.0,
+            }
+        );
+        assert_eq!(stats.series.len(), 7);
+        assert!(stats.series.iter().all(|point| point.pageviews == 0));
+        assert!(stats.top_pages.is_empty());
+        assert!(stats.top_referrers.is_empty());
+        assert!(stats.top_events.is_empty());
+    }
+}

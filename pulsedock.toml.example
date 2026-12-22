@@ -1,0 +1,21 @@
+# PulseDock sample configuration.
+# Copy to pulsedock.toml (auto-loaded from the current directory when --config is omitted).
+
+# Numeric IP:PORT to bind. Port 0 is not allowed.
+listen = "0.0.0.0:8080"
+
+# SQLite database file. Parent directories are created automatically.
+database = "data/pulsedock.db"
+
+# Name of the environment variable holding the admin API token.
+# When this key is omitted, or the variable is unset/empty, admin endpoints are OPEN
+# (development mode; a warning is logged by `pulsedock serve`).
+admin_token_env = "PULSEDOCK_ADMIN_TOKEN"
+
+# Optional public origin used in the tracker installation snippet shown in the dashboard.
+# Must be an origin without a path: http(s)://host[:port]
+# public_url = "https://stats.example.com"
+
+# Optional CORS allowlist for /api/*. Omit or leave empty to allow any origin.
+# Entries must be origins without paths.
+# cors_origins = ["https://example.com", "https://www.example.com"]

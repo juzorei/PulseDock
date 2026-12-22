@@ -1,0 +1,21 @@
+# Build output
+/target/
+
+# Local runtime data (SQLite database, WAL and shared-memory files)
+/data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Local configuration and secrets
+/pulsedock.toml
+.env
+.env.*
+
+# Logs and editor files
+*.log
+.DS_Store
+.idea/
+.vscode/
