@@ -9,6 +9,8 @@ use chrono::{Duration, NaiveDate, Utc};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
+use crate::db::{Funnel, FunnelStep};
+
 pub const DEFAULT_RANGE_DAYS: i64 = 30;
 pub const MAX_RANGE_DAYS: i64 = 3660;
 pub const TOP_LIMIT: i64 = 10;
@@ -108,6 +110,37 @@ pub struct StatsResponse {
     pub top_referrers: Vec<TopReferrer>,
     pub top_events: Vec<TopEvent>,
     pub goals: Vec<GoalStat>,
+}
+
+/// One step of a funnel with the number of sessions that reached it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FunnelStepStat {
+    pub index: usize,
+    pub kind: String,
+    pub target: String,
+    pub sessions: i64,
+    pub conversion_rate: f64,
+}
+
+/// Funnel statistics for a date range as returned by the funnel stats API.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FunnelStats {
+    pub funnel_id: i64,
+    pub name: String,
+    pub steps: Vec<FunnelStepStat>,
+    pub total_sessions: i64,
+}
+
+/// Funnel definition plus last-step conversion summary for a date range.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FunnelSummary {
+    pub id: i64,
+    pub name: String,
+    pub steps: Vec<FunnelStep>,
+    pub created_at: String,
+    pub total_sessions: i64,
+    pub conversions: i64,
+    pub conversion_rate: f64,
 }
 
 /// Current UTC date; all day buckets and default ranges use UTC.
@@ -426,6 +459,143 @@ fn goal_stats_with_sessions(
     }
 
     Ok(stats)
+}
+
+fn round_rate(part: i64, whole: i64) -> f64 {
+    if whole > 0 {
+        ((part as f64 / whole as f64) * 10_000.0).round() / 10_000.0
+    } else {
+        0.0
+    }
+}
+
+fn funnel_step_matches(
+    step: &FunnelStep,
+    event_type: &str,
+    name: Option<&str>,
+    path: Option<&str>,
+) -> bool {
+    match step.kind.as_str() {
+        "event" => event_type == "event" && name == Some(step.target.as_str()),
+        "path" => event_type == "pageview" && path == Some(step.target.as_str()),
+        _ => false,
+    }
+}
+
+/// Compute per-step funnel statistics for one funnel in a date range.
+///
+/// Only events inside the range (`day >= from AND day <= to`) are considered.
+/// Events are processed per session in `(created_at, id)` order. A session
+/// passes step 0 when it has an event matching step 0; it passes step `i` when,
+/// after the event that satisfied step `i - 1`, a later event matches step `i`.
+///
+/// * `sessions` on each step is the number of sessions that completed steps
+///   `0..=i` in order;
+/// * `conversion_rate` is `sessions_step / sessions_step0`, rounded to 4
+///   decimal places (`0.0` when no session reached step 0);
+/// * `total_sessions` is the number of distinct sessions with any event in
+///   range.
+pub fn compute_funnel_stats(
+    conn: &Connection,
+    site_internal_id: i64,
+    funnel: &Funnel,
+    range: &DateRange,
+) -> rusqlite::Result<FunnelStats> {
+    let from = range.from_string();
+    let to = range.to_string_value();
+
+    let total_sessions: i64 = conn.query_row(
+        "SELECT COUNT(DISTINCT session_id)
+         FROM events
+         WHERE site_id = ?1 AND day >= ?2 AND day <= ?3",
+        params![site_internal_id, &from, &to],
+        |row| row.get(0),
+    )?;
+
+    let mut step_sessions = vec![0_i64; funnel.steps.len()];
+    if !funnel.steps.is_empty() {
+        let mut stmt = conn.prepare(
+            "SELECT session_id, type, name, path
+             FROM events
+             WHERE site_id = ?1 AND day >= ?2 AND day <= ?3
+             ORDER BY session_id ASC, created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![site_internal_id, &from, &to], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+
+        let mut current_session: Option<String> = None;
+        let mut next_step = 0_usize;
+        for row in rows {
+            let (session_id, event_type, name, path) = row?;
+            if current_session.as_deref() != Some(session_id.as_str()) {
+                current_session = Some(session_id);
+                next_step = 0;
+            }
+            if next_step < funnel.steps.len()
+                && funnel_step_matches(
+                    &funnel.steps[next_step],
+                    &event_type,
+                    name.as_deref(),
+                    path.as_deref(),
+                )
+            {
+                step_sessions[next_step] += 1;
+                next_step += 1;
+            }
+        }
+    }
+
+    let step0_sessions = step_sessions.first().copied().unwrap_or(0);
+    let steps = funnel
+        .steps
+        .iter()
+        .zip(step_sessions.iter().copied())
+        .enumerate()
+        .map(|(index, (step, sessions))| FunnelStepStat {
+            index,
+            kind: step.kind.clone(),
+            target: step.target.clone(),
+            sessions,
+            conversion_rate: round_rate(sessions, step0_sessions),
+        })
+        .collect();
+
+    Ok(FunnelStats {
+        funnel_id: funnel.id,
+        name: funnel.name.clone(),
+        steps,
+        total_sessions,
+    })
+}
+
+/// Compute last-step conversion summaries for a list of funnels in a range.
+pub fn compute_funnel_summaries(
+    conn: &Connection,
+    site_internal_id: i64,
+    funnels: &[Funnel],
+    range: &DateRange,
+) -> rusqlite::Result<Vec<FunnelSummary>> {
+    let mut summaries = Vec::with_capacity(funnels.len());
+    for funnel in funnels {
+        let stats = compute_funnel_stats(conn, site_internal_id, funnel, range)?;
+        let last = stats.steps.last();
+        summaries.push(FunnelSummary {
+            id: funnel.id,
+            name: funnel.name.clone(),
+            steps: funnel.steps.clone(),
+            created_at: funnel.created_at.clone(),
+            total_sessions: stats.total_sessions,
+            conversions: last.map(|step| step.sessions).unwrap_or(0),
+            conversion_rate: last.map(|step| step.conversion_rate).unwrap_or(0.0),
+        });
+    }
+    Ok(summaries)
 }
 
 #[cfg(test)]
@@ -1044,5 +1214,399 @@ mod tests {
         let stats = compute_stats(&conn, internal_id, &event_range).unwrap();
         assert_eq!(stats.goals[0].conversions, 1);
         assert_eq!(stats.goals[0].conversion_rate, 1.0);
+    }
+
+    fn event_at(
+        kind: &str,
+        name: Option<&str>,
+        path: &str,
+        session: &str,
+        day: &str,
+        time: &str,
+    ) -> NewEvent {
+        let mut item = event(kind, name, path, "visitor", session, day, None, None);
+        item.created_at = format!("{day}T{time}Z");
+        item
+    }
+
+    #[test]
+    fn computes_funnel_steps_in_order_with_repeats_breaks_and_ranges() {
+        let db = Database::open_in_memory().unwrap();
+        let site = db.create_site("Funnel", "funnel.example").unwrap();
+        let internal_id = db.find_site(&site.site_id).unwrap().unwrap().id;
+        let other_site = db.create_site("Other", "other.example").unwrap();
+        let other_id = db.find_site(&other_site.site_id).unwrap().unwrap().id;
+
+        let step = |kind: &str, target: &str| FunnelStep {
+            kind: kind.to_string(),
+            target: target.to_string(),
+        };
+        let funnel = db
+            .create_funnel(
+                internal_id,
+                "Signup flow",
+                &[
+                    step("path", "/pricing"),
+                    step("event", "signup"),
+                    step("path", "/thanks"),
+                ],
+            )
+            .unwrap();
+        // Same steps in a different order prove that ordering matters.
+        let reverse = db
+            .create_funnel(
+                internal_id,
+                "Reverse",
+                &[step("event", "signup"), step("path", "/pricing")],
+            )
+            .unwrap();
+        let never_starts = db
+            .create_funnel(
+                internal_id,
+                "Never starts",
+                &[step("path", "/missing"), step("event", "signup")],
+            )
+            .unwrap();
+        let other_funnel = db
+            .create_funnel(
+                other_id,
+                "Other site",
+                &[
+                    step("path", "/pricing"),
+                    step("event", "signup"),
+                    step("path", "/thanks"),
+                ],
+            )
+            .unwrap();
+
+        let day = "2026-01-10";
+        let rows = vec![
+            // Complete session.
+            event_at("pageview", None, "/pricing", "full", day, "10:00:00"),
+            event_at("event", Some("signup"), "/pricing", "full", day, "10:00:05"),
+            event_at("pageview", None, "/thanks", "full", day, "10:00:10"),
+            // Repeated step 0 and step 1 events still complete the funnel once.
+            event_at("pageview", None, "/pricing", "repeat", day, "10:00:00"),
+            event_at("pageview", None, "/pricing", "repeat", day, "10:00:02"),
+            event_at(
+                "event",
+                Some("signup"),
+                "/pricing",
+                "repeat",
+                day,
+                "10:00:04",
+            ),
+            event_at(
+                "event",
+                Some("signup"),
+                "/pricing",
+                "repeat",
+                day,
+                "10:00:06",
+            ),
+            event_at("pageview", None, "/thanks", "repeat", day, "10:00:08"),
+            // Out of order: signup happens before the pricing pageview.
+            event_at(
+                "event",
+                Some("signup"),
+                "/pricing",
+                "broken",
+                day,
+                "10:00:00",
+            ),
+            event_at("pageview", None, "/pricing", "broken", day, "10:00:05"),
+            // Stops after step 1.
+            event_at("pageview", None, "/pricing", "partial", day, "10:00:00"),
+            event_at(
+                "event",
+                Some("signup"),
+                "/pricing",
+                "partial",
+                day,
+                "10:00:03",
+            ),
+            // Same created_at: the smaller id (earlier insert) comes first.
+            event_at("pageview", None, "/pricing", "tie_ok", day, "11:00:00"),
+            event_at(
+                "event",
+                Some("signup"),
+                "/pricing",
+                "tie_ok",
+                day,
+                "11:00:00",
+            ),
+            // Same created_at but the wrong order: signup is inserted first.
+            event_at(
+                "event",
+                Some("signup"),
+                "/pricing",
+                "tie_reverse",
+                day,
+                "11:00:00",
+            ),
+            event_at("pageview", None, "/pricing", "tie_reverse", day, "11:00:00"),
+            // Unrelated session counts in total_sessions only.
+            event_at("pageview", None, "/about", "unrelated", day, "10:00:00"),
+            // A path step only matches pageviews, not events with the same path.
+            event_at(
+                "event",
+                Some("other"),
+                "/pricing",
+                "type_mismatch",
+                day,
+                "10:00:00",
+            ),
+            event_at(
+                "event",
+                Some("signup"),
+                "/pricing",
+                "type_mismatch",
+                day,
+                "10:00:01",
+            ),
+            event_at(
+                "pageview",
+                None,
+                "/thanks",
+                "type_mismatch",
+                day,
+                "10:00:02",
+            ),
+            // Next day: complete session.
+            event_at(
+                "pageview",
+                None,
+                "/pricing",
+                "day11",
+                "2026-01-11",
+                "09:00:00",
+            ),
+            event_at(
+                "event",
+                Some("signup"),
+                "/pricing",
+                "day11",
+                "2026-01-11",
+                "09:00:05",
+            ),
+            event_at(
+                "pageview",
+                None,
+                "/thanks",
+                "day11",
+                "2026-01-11",
+                "09:00:10",
+            ),
+            // Session spanning days: only step 0 is inside the first range.
+            event_at("pageview", None, "/pricing", "cross", day, "23:50:00"),
+            event_at(
+                "event",
+                Some("signup"),
+                "/pricing",
+                "cross",
+                "2026-01-12",
+                "00:05:00",
+            ),
+            event_at(
+                "pageview",
+                None,
+                "/thanks",
+                "cross",
+                "2026-01-12",
+                "00:05:10",
+            ),
+            // Outside the main range.
+            event_at(
+                "pageview",
+                None,
+                "/pricing",
+                "outside",
+                "2026-02-01",
+                "12:00:00",
+            ),
+            event_at(
+                "event",
+                Some("signup"),
+                "/pricing",
+                "outside",
+                "2026-02-01",
+                "12:00:05",
+            ),
+            event_at(
+                "pageview",
+                None,
+                "/thanks",
+                "outside",
+                "2026-02-01",
+                "12:00:10",
+            ),
+        ];
+        for row in &rows {
+            db.insert_event(internal_id, row).unwrap();
+        }
+        // Events for another site must not leak into this site's funnels.
+        for row in [
+            event_at("pageview", None, "/pricing", "other", day, "10:00:00"),
+            event_at(
+                "event",
+                Some("signup"),
+                "/pricing",
+                "other",
+                day,
+                "10:00:05",
+            ),
+            event_at("pageview", None, "/thanks", "other", day, "10:00:10"),
+        ] {
+            db.insert_event(other_id, &row).unwrap();
+        }
+
+        let funnels = db.list_funnels(internal_id).unwrap();
+        let conn = db.lock().unwrap();
+        let range = |from: &str, to: &str| DateRange {
+            from: date(from),
+            to: date(to),
+            today: date("2026-12-21"),
+        };
+        let step_stat =
+            |index: usize, kind: &str, target: &str, sessions: i64, rate: f64| FunnelStepStat {
+                index,
+                kind: kind.to_string(),
+                target: target.to_string(),
+                sessions,
+                conversion_rate: rate,
+            };
+
+        // Single day: 9 sessions; 7 reach step 0, 4 reach step 1, 2 complete.
+        let day_range = range("2026-01-10", "2026-01-10");
+        let stats = compute_funnel_stats(&conn, internal_id, &funnel, &day_range).unwrap();
+        assert_eq!(
+            stats,
+            FunnelStats {
+                funnel_id: funnel.id,
+                name: "Signup flow".to_string(),
+                steps: vec![
+                    step_stat(0, "path", "/pricing", 7, 1.0),
+                    step_stat(1, "event", "signup", 4, 0.5714),
+                    step_stat(2, "path", "/thanks", 2, 0.2857),
+                ],
+                total_sessions: 9,
+            }
+        );
+
+        // Reverse order: 7 sessions have signup; only 2 of them visit pricing
+        // afterwards (the "broken" and "tie_reverse" sessions).
+        let reversed = compute_funnel_stats(&conn, internal_id, &reverse, &day_range).unwrap();
+        assert_eq!(
+            reversed.steps,
+            vec![
+                step_stat(0, "event", "signup", 7, 1.0),
+                step_stat(1, "path", "/pricing", 2, 0.2857),
+            ]
+        );
+        assert_eq!(reversed.total_sessions, 9);
+
+        // No session reaches step 0: every rate is 0.0, even though signup
+        // events exist in range.
+        let never = compute_funnel_stats(&conn, internal_id, &never_starts, &day_range).unwrap();
+        assert_eq!(
+            never.steps,
+            vec![
+                step_stat(0, "path", "/missing", 0, 0.0),
+                step_stat(1, "event", "signup", 0, 0.0),
+            ]
+        );
+        assert_eq!(never.total_sessions, 9);
+
+        // Two days: adds the day-11 session (10 sessions, 8 -> 5 -> 3).
+        let two_days = range("2026-01-10", "2026-01-11");
+        let stats = compute_funnel_stats(&conn, internal_id, &funnel, &two_days).unwrap();
+        assert_eq!(
+            stats.steps,
+            vec![
+                step_stat(0, "path", "/pricing", 8, 1.0),
+                step_stat(1, "event", "signup", 5, 0.625),
+                step_stat(2, "path", "/thanks", 3, 0.375),
+            ]
+        );
+        assert_eq!(stats.total_sessions, 10);
+
+        // Three days: the cross-day session now completes all steps (10
+        // sessions, 8 -> 6 -> 4). The session is not double-counted.
+        let three_days = range("2026-01-10", "2026-01-12");
+        let stats = compute_funnel_stats(&conn, internal_id, &funnel, &three_days).unwrap();
+        assert_eq!(
+            stats.steps,
+            vec![
+                step_stat(0, "path", "/pricing", 8, 1.0),
+                step_stat(1, "event", "signup", 6, 0.75),
+                step_stat(2, "path", "/thanks", 4, 0.5),
+            ]
+        );
+        assert_eq!(stats.total_sessions, 10);
+
+        // Only the second half of the cross-day session is in range: it counts
+        // in total_sessions but cannot pass step 0.
+        let last_day = range("2026-01-12", "2026-01-12");
+        let stats = compute_funnel_stats(&conn, internal_id, &funnel, &last_day).unwrap();
+        assert_eq!(
+            stats.steps,
+            vec![
+                step_stat(0, "path", "/pricing", 0, 0.0),
+                step_stat(1, "event", "signup", 0, 0.0),
+                step_stat(2, "path", "/thanks", 0, 0.0),
+            ]
+        );
+        assert_eq!(stats.total_sessions, 1);
+
+        // The February session is isolated to its own range.
+        let february = range("2026-02-01", "2026-02-01");
+        let stats = compute_funnel_stats(&conn, internal_id, &funnel, &february).unwrap();
+        assert_eq!(
+            stats.steps,
+            vec![
+                step_stat(0, "path", "/pricing", 1, 1.0),
+                step_stat(1, "event", "signup", 1, 1.0),
+                step_stat(2, "path", "/thanks", 1, 1.0),
+            ]
+        );
+        assert_eq!(stats.total_sessions, 1);
+
+        // Range with no events: zero sessions and 0.0 rates.
+        let empty = range("2027-01-01", "2027-01-01");
+        let stats = compute_funnel_stats(&conn, internal_id, &funnel, &empty).unwrap();
+        assert_eq!(
+            stats.steps,
+            vec![
+                step_stat(0, "path", "/pricing", 0, 0.0),
+                step_stat(1, "event", "signup", 0, 0.0),
+                step_stat(2, "path", "/thanks", 0, 0.0),
+            ]
+        );
+        assert_eq!(stats.total_sessions, 0);
+
+        // Funnel stats are scoped to their site.
+        let other_stats = compute_funnel_stats(&conn, other_id, &other_funnel, &day_range).unwrap();
+        assert_eq!(
+            other_stats.steps,
+            vec![
+                step_stat(0, "path", "/pricing", 1, 1.0),
+                step_stat(1, "event", "signup", 1, 1.0),
+                step_stat(2, "path", "/thanks", 1, 1.0),
+            ]
+        );
+        assert_eq!(other_stats.total_sessions, 1);
+
+        // Summaries use the last step for conversions and conversion rate.
+        let summaries = compute_funnel_summaries(&conn, internal_id, &funnels, &two_days).unwrap();
+        assert_eq!(summaries.len(), 3);
+        assert_eq!(summaries[0].id, funnel.id);
+        assert_eq!(summaries[0].steps, funnel.steps);
+        assert_eq!(summaries[0].total_sessions, 10);
+        assert_eq!(summaries[0].conversions, 3);
+        assert_eq!(summaries[0].conversion_rate, 0.375);
+        assert_eq!(summaries[1].conversions, 2);
+        assert_eq!(summaries[1].conversion_rate, 0.25);
+        assert_eq!(summaries[2].conversions, 0);
+        assert_eq!(summaries[2].conversion_rate, 0.0);
     }
 }

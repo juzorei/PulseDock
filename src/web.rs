@@ -20,10 +20,14 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 
 use crate::config::Config;
-use crate::db::{normalize_site_fields, Database, GoalError, Site};
+use crate::db::{
+    normalize_site_fields, parse_funnel_steps_text, Database, FunnelError, FunnelStep, GoalError,
+    Site,
+};
 use crate::ingest::{self, MAX_EVENT_BODY_BYTES};
 use crate::stats::{
-    self, DateRange, GoalStat, StatsQuery, StatsResponse, TopEvent, TopPage, TopReferrer,
+    self, DateRange, FunnelSummary, GoalStat, StatsQuery, StatsResponse, TopEvent, TopPage,
+    TopReferrer,
 };
 use crate::tracker;
 
@@ -80,6 +84,18 @@ pub fn router(state: AppState) -> Result<Router> {
             "/api/sites/{site_id}/goals/{goal_id}",
             delete(api_delete_goal),
         )
+        .route(
+            "/api/sites/{site_id}/funnels",
+            get(api_list_funnels).post(api_create_funnel),
+        )
+        .route(
+            "/api/sites/{site_id}/funnels/{funnel_id}",
+            delete(api_delete_funnel),
+        )
+        .route(
+            "/api/sites/{site_id}/funnels/{funnel_id}/stats",
+            get(api_funnel_stats),
+        )
         .layer(cors)
         .with_state(state.clone());
 
@@ -92,6 +108,11 @@ pub fn router(state: AppState) -> Result<Router> {
         .route(
             "/sites/{site_id}/goals/{goal_id}/delete",
             post(ui_delete_goal),
+        )
+        .route("/sites/{site_id}/funnels", post(ui_create_funnel))
+        .route(
+            "/sites/{site_id}/funnels/{funnel_id}/delete",
+            post(ui_delete_funnel),
         )
         .fallback(not_found)
         .with_state(state)
@@ -422,6 +443,174 @@ pub async fn api_delete_goal(
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct FunnelRequest {
+    pub name: String,
+    pub steps: Vec<FunnelStep>,
+}
+
+fn funnel_error_message(err: &FunnelError) -> String {
+    err.message()
+}
+
+/// `GET /api/sites/{site_id}/funnels?from=YYYY-MM-DD&to=YYYY-MM-DD`
+///
+/// Admin-protected like `/api/sites`. Returns every funnel with its last-step
+/// conversions and conversion rate for the requested range (default: last 30
+/// days).
+pub async fn api_list_funnels(
+    State(state): State<AppState>,
+    Path(site_id): Path<String>,
+    Query(query): Query<StatsQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let record = match state.db.find_site(&site_id) {
+        Ok(Some(record)) => record,
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "site not found"),
+        Err(err) => return internal_error("failed to look up site", err),
+    };
+
+    let range = match stats::resolve_range(&query, stats::today_utc()) {
+        Ok(range) => range,
+        Err(message) => return api_error(StatusCode::BAD_REQUEST, message),
+    };
+
+    let funnels = match state.db.list_funnels(record.id) {
+        Ok(funnels) => funnels,
+        Err(err) => return internal_error("failed to list funnels", err),
+    };
+    let summaries = {
+        let conn = match state.db.lock() {
+            Ok(conn) => conn,
+            Err(err) => return internal_error("failed to lock database", err),
+        };
+        stats::compute_funnel_summaries(&conn, record.id, &funnels, &range)
+    };
+
+    match summaries {
+        Ok(summaries) => Json(summaries).into_response(),
+        Err(err) => internal_error("failed to compute funnel stats", err),
+    }
+}
+
+/// `POST /api/sites/{site_id}/funnels` with JSON `{ name, steps }`.
+///
+/// Admin-protected like `/api/sites`. Returns 201 with the created funnel, 400
+/// on validation errors and 409 when a funnel with the same name already
+/// exists.
+pub async fn api_create_funnel(
+    State(state): State<AppState>,
+    Path(site_id): Path<String>,
+    headers: HeaderMap,
+    payload: Result<Json<FunnelRequest>, JsonRejection>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let record = match state.db.find_site(&site_id) {
+        Ok(Some(record)) => record,
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "site not found"),
+        Err(err) => return internal_error("failed to look up site", err),
+    };
+
+    let Json(request) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid JSON body: {}", rejection.body_text()),
+            );
+        }
+    };
+
+    match state
+        .db
+        .create_funnel(record.id, &request.name, &request.steps)
+    {
+        Ok(funnel) => (StatusCode::CREATED, Json(funnel)).into_response(),
+        Err(err @ FunnelError::Invalid(_)) => {
+            api_error(StatusCode::BAD_REQUEST, funnel_error_message(&err))
+        }
+        Err(err @ FunnelError::DuplicateName) => {
+            api_error(StatusCode::CONFLICT, funnel_error_message(&err))
+        }
+        Err(FunnelError::Database(err)) => internal_error("failed to create funnel", err),
+    }
+}
+
+/// `DELETE /api/sites/{site_id}/funnels/{funnel_id}`
+///
+/// Admin-protected like `/api/sites`. Returns 204 on success, 404 when the
+/// funnel does not exist for the site.
+pub async fn api_delete_funnel(
+    State(state): State<AppState>,
+    Path((site_id, funnel_id)): Path<(String, i64)>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let record = match state.db.find_site(&site_id) {
+        Ok(Some(record)) => record,
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "site not found"),
+        Err(err) => return internal_error("failed to look up site", err),
+    };
+
+    match state.db.delete_funnel(record.id, funnel_id) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => api_error(StatusCode::NOT_FOUND, "funnel not found"),
+        Err(err) => internal_error("failed to delete funnel", err),
+    }
+}
+
+/// `GET /api/sites/{site_id}/funnels/{funnel_id}/stats?from=YYYY-MM-DD&to=YYYY-MM-DD`
+///
+/// Admin-protected like `/api/sites`. Returns per-step sessions and conversion
+/// rates (relative to step 0 sessions) plus the total number of sessions in the
+/// requested range (default: last 30 days).
+pub async fn api_funnel_stats(
+    State(state): State<AppState>,
+    Path((site_id, funnel_id)): Path<(String, i64)>,
+    Query(query): Query<StatsQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let record = match state.db.find_site(&site_id) {
+        Ok(Some(record)) => record,
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "site not found"),
+        Err(err) => return internal_error("failed to look up site", err),
+    };
+
+    let funnel = match state.db.find_funnel(record.id, funnel_id) {
+        Ok(Some(funnel)) => funnel,
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "funnel not found"),
+        Err(err) => return internal_error("failed to look up funnel", err),
+    };
+
+    let range = match stats::resolve_range(&query, stats::today_utc()) {
+        Ok(range) => range,
+        Err(message) => return api_error(StatusCode::BAD_REQUEST, message),
+    };
+
+    let computed = {
+        let conn = match state.db.lock() {
+            Ok(conn) => conn,
+            Err(err) => return internal_error("failed to lock database", err),
+        };
+        stats::compute_funnel_stats(&conn, record.id, &funnel, &range)
+    };
+
+    match computed {
+        Ok(stats) => Json(stats).into_response(),
+        Err(err) => internal_error("failed to compute funnel stats", err),
+    }
+}
+
 async fn not_found(uri: Uri) -> Response {
     if uri.path().starts_with("/api/") {
         return api_error(StatusCode::NOT_FOUND, "not found");
@@ -528,6 +717,17 @@ pub async fn dashboard_page(
         ),
     };
 
+    let funnels = match state.db.list_funnels(record.id) {
+        Ok(funnels) => funnels,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to load funnels for dashboard");
+            return html_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                page("Error", render_error_page("Failed to load funnels.")),
+            );
+        }
+    };
+
     let computed = {
         let conn = match state.db.lock() {
             Ok(conn) => conn,
@@ -542,11 +742,14 @@ pub async fn dashboard_page(
                 );
             }
         };
-        stats::compute_stats(&conn, record.id, &range)
+        stats::compute_stats(&conn, record.id, &range).and_then(|stats| {
+            let funnels = stats::compute_funnel_summaries(&conn, record.id, &funnels, &range)?;
+            Ok((stats, funnels))
+        })
     };
 
-    let stats = match computed {
-        Ok(stats) => stats,
+    let (stats, funnels) = match computed {
+        Ok(computed) => computed,
         Err(err) => {
             tracing::error!(error = %err, "failed to compute dashboard stats");
             return html_response(
@@ -569,7 +772,7 @@ pub async fn dashboard_page(
     );
 
     let title = format!("{} — dashboard", record.site.name);
-    let can_manage_goals = state.admin_token.is_none();
+    let can_manage = state.admin_token.is_none();
     html_response(
         StatusCode::OK,
         page(
@@ -577,10 +780,11 @@ pub async fn dashboard_page(
             render_dashboard(
                 &record.site,
                 &stats,
+                &funnels,
                 &range,
                 &base_url,
                 notice.as_deref(),
-                can_manage_goals,
+                can_manage,
             ),
         ),
     )
@@ -708,6 +912,147 @@ pub async fn ui_delete_goal(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Something went wrong",
                 "Failed to delete the goal.",
+                Some(&dashboard),
+            )
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FunnelFormRequest {
+    pub name: String,
+    pub steps: String,
+}
+
+/// `POST /sites/{site_id}/funnels` — server-rendered funnel form (urlencoded).
+///
+/// `steps` is a newline-separated list of `kind:target` lines (for example
+/// `path:/pricing` or `event:signup`). Like the goal forms, funnel management
+/// is enabled only when no admin token is configured (development/open mode);
+/// with an admin token this route returns 403.
+pub async fn ui_create_funnel(
+    State(state): State<AppState>,
+    Path(site_id): Path<String>,
+    payload: Result<Form<FunnelFormRequest>, FormRejection>,
+) -> Response {
+    if state.admin_token.is_some() {
+        return ui_error_response(
+            StatusCode::FORBIDDEN,
+            "Funnel management is locked",
+            "An admin token is configured. Use the admin API (POST /api/sites/{site_id}/funnels) with the token to add funnels.",
+            None,
+        );
+    }
+    let record = match state.db.find_site(&site_id) {
+        Ok(Some(record)) => record,
+        Ok(None) => return site_not_found_response(&site_id),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to look up site for funnel form");
+            return ui_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Something went wrong",
+                "Failed to load the site.",
+                None,
+            );
+        }
+    };
+
+    let Form(request) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => {
+            let dashboard = format!("/sites/{site_id}");
+            return ui_error_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid funnel",
+                &rejection.body_text(),
+                Some(&dashboard),
+            );
+        }
+    };
+
+    let dashboard = format!("/sites/{site_id}");
+    let steps = match parse_funnel_steps_text(&request.steps) {
+        Ok(steps) => steps,
+        Err(message) => {
+            return ui_error_response(
+                StatusCode::BAD_REQUEST,
+                "Funnel not added",
+                &message,
+                Some(&dashboard),
+            );
+        }
+    };
+
+    match state.db.create_funnel(record.id, &request.name, &steps) {
+        Ok(_) => Redirect::to(&dashboard).into_response(),
+        Err(err @ (FunnelError::Invalid(_) | FunnelError::DuplicateName)) => {
+            let status = if matches!(err, FunnelError::DuplicateName) {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            let message = funnel_error_message(&err);
+            ui_error_response(status, "Funnel not added", &message, Some(&dashboard))
+        }
+        Err(FunnelError::Database(err)) => {
+            tracing::error!(error = %err, "failed to create funnel from UI form");
+            ui_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Something went wrong",
+                "Failed to save the funnel.",
+                Some(&dashboard),
+            )
+        }
+    }
+}
+
+/// `POST /sites/{site_id}/funnels/{funnel_id}/delete` — server-rendered delete
+/// form. Same access model as [`ui_create_funnel`]: enabled only when no admin
+/// token is configured.
+pub async fn ui_delete_funnel(
+    State(state): State<AppState>,
+    Path((site_id, funnel_id)): Path<(String, i64)>,
+) -> Response {
+    if state.admin_token.is_some() {
+        return ui_error_response(
+            StatusCode::FORBIDDEN,
+            "Funnel management is locked",
+            "An admin token is configured. Use the admin API (DELETE /api/sites/{site_id}/funnels/{funnel_id}) with the token to delete funnels.",
+            None,
+        );
+    }
+    let record = match state.db.find_site(&site_id) {
+        Ok(Some(record)) => record,
+        Ok(None) => return site_not_found_response(&site_id),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to look up site for funnel delete");
+            return ui_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Something went wrong",
+                "Failed to load the site.",
+                None,
+            );
+        }
+    };
+
+    match state.db.delete_funnel(record.id, funnel_id) {
+        Ok(true) => Redirect::to(&format!("/sites/{site_id}")).into_response(),
+        Ok(false) => {
+            let dashboard = format!("/sites/{site_id}");
+            ui_error_response(
+                StatusCode::NOT_FOUND,
+                "Funnel not found",
+                "The funnel does not exist for this site.",
+                Some(&dashboard),
+            )
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "failed to delete funnel from UI form");
+            let dashboard = format!("/sites/{site_id}");
+            ui_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Something went wrong",
+                "Failed to delete the funnel.",
                 Some(&dashboard),
             )
         }
@@ -1295,7 +1640,7 @@ code, pre, .mono {
   text-transform: uppercase;
   color: var(--muted);
 }
-.goal-form input, .goal-form select {
+.goal-form input, .goal-form select, .goal-form textarea {
   font: inherit;
   font-size: 0.86rem;
   font-weight: 500;
@@ -1309,6 +1654,22 @@ code, pre, .mono {
   min-width: 0;
   max-width: 100%;
 }
+.goal-form textarea {
+  resize: vertical;
+  min-height: 92px;
+  line-height: 1.45;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  font-size: 0.8rem;
+}
+.funnel-form label.funnel-steps-field { flex: 1 1 280px; }
+.funnel-steps {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.funnel-arrow { color: var(--muted); font-size: 0.78rem; }
+.funnel-step-form { margin-top: 4px; }
 .inline-form { margin: 0; display: inline; }
 .btn-small { padding: 5px 10px; font-size: 0.75rem; }
 .btn-danger { background: var(--signal); }
@@ -1490,10 +1851,11 @@ fn render_index(sites: &[Site]) -> Markup {
 fn render_dashboard(
     site: &Site,
     stats: &StatsResponse,
+    funnels: &[FunnelSummary],
     range: &DateRange,
     base_url: &str,
     notice: Option<&str>,
-    can_manage_goals: bool,
+    can_manage: bool,
 ) -> Markup {
     let from = range.from_string();
     let to = range.to_string_value();
@@ -1587,7 +1949,8 @@ fn render_dashboard(
             (render_top_events(&stats.top_events))
         }
 
-        (render_goals(site, &stats.goals, can_manage_goals))
+        (render_goals(site, &stats.goals, can_manage))
+        (render_funnels(site, funnels, can_manage))
 
         section class="panel install" aria-labelledby="install-title" {
             div class="install-copy" {
@@ -1850,6 +2213,85 @@ fn render_goals(site: &Site, goals: &[GoalStat], can_manage_goals: bool) -> Mark
             } @else {
                 p class="panel-note" {
                     "Goal management is locked because an admin token is configured. Use the admin API with the token to add or delete goals."
+                }
+            }
+        }
+    }
+}
+
+fn render_funnels(site: &Site, funnels: &[FunnelSummary], can_manage: bool) -> Markup {
+    let funnels_action = format!("/sites/{}/funnels", site.site_id);
+    html! {
+        section class="panel goals-panel funnels-panel" aria-labelledby="funnels-title" {
+            div class="panel-head" {
+                div {
+                    p class="eyebrow" { "JOURNEYS" }
+                    h2 id="funnels-title" { "Funnels" }
+                }
+                span class="panel-note" { "last-step conversions in selected period" }
+            }
+            @if funnels.is_empty() {
+                p class="panel-empty" {
+                    "No funnels configured yet. Define 2–8 ordered event or page-path steps to see where sessions drop off."
+                }
+            } @else {
+                div class="goals-table-wrap" {
+                    table class="goals-table funnels-table" {
+                        thead {
+                            tr {
+                                th scope="col" { "Name" }
+                                th scope="col" { "Steps" }
+                                th scope="col" class="num" { "Conversions" }
+                                th scope="col" class="num" { "Rate" }
+                                @if can_manage {
+                                    th scope="col" { "Actions" }
+                                }
+                            }
+                        }
+                        tbody {
+                            @for funnel in funnels {
+                                tr {
+                                    td { (funnel.name) }
+                                    td {
+                                        span class="funnel-steps" {
+                                            @for (index, step) in funnel.steps.iter().enumerate() {
+                                                @if index > 0 {
+                                                    span class="funnel-arrow" aria-hidden="true" { "→" }
+                                                }
+                                                code { (step.kind) ":" (step.target) }
+                                            }
+                                        }
+                                    }
+                                    td class="num" { (format_number(funnel.conversions)) }
+                                    td class="num" { (format_percent(funnel.conversion_rate)) }
+                                    @if can_manage {
+                                        td {
+                                            form class="inline-form" method="post" action=(format!("/sites/{}/funnels/{}/delete", site.site_id, funnel.id)) {
+                                                button type="submit" class="btn btn-small btn-danger" { "Delete" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            @if can_manage {
+                form class="goal-form funnel-form" method="post" action=(funnels_action) {
+                    label {
+                        span { "Name" }
+                        input type="text" name="name" maxlength="64" required placeholder="Checkout funnel";
+                    }
+                    label class="funnel-steps-field" {
+                        span { "Steps (one per line, kind:target)" }
+                        textarea name="steps" rows="4" required placeholder="path:/\npath:/pricing\nevent:signup" {}
+                    }
+                    button type="submit" class="btn" { "Add funnel" }
+                }
+            } @else {
+                p class="panel-note" {
+                    "Funnel management is locked because an admin token is configured. Use the admin API with the token to add or delete funnels."
                 }
             }
         }
