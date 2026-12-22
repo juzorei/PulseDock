@@ -192,6 +192,21 @@ fn stored_event(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn stored_event_at(
+    kind: &str,
+    name: Option<&str>,
+    path: &str,
+    visitor: &str,
+    session: &str,
+    day: &str,
+    created_at: &str,
+) -> NewEvent {
+    let mut event = stored_event(kind, name, path, visitor, session, day, None);
+    event.created_at = created_at.to_string();
+    event
+}
+
 fn is_hex64(value: &str) -> bool {
     value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit())
 }
@@ -2112,4 +2127,1160 @@ async fn ui_goal_forms_are_locked_when_admin_token_is_configured() {
     .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert_eq!(state.db.list_goals(record.id).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn funnels_api_crud_validation_auth_and_unknown_site() {
+    let (app, state) = make_app(Some(TEST_TOKEN));
+    let auth = [("authorization", AUTH_BEARER)];
+    let site = create_site(&app, &auth, "Funnels API", "funnels.example.com").await;
+    let site_id = site["site_id"].as_str().unwrap().to_string();
+    let funnels_uri = format!("/api/sites/{site_id}/funnels");
+    let steps_payload = json!([
+        { "kind": "path", "target": "/pricing" },
+        { "kind": "event", "target": "signup" }
+    ]);
+
+    // All funnel endpoints require the admin token when it is configured.
+    let response = send(
+        &app,
+        post_json(
+            &funnels_uri,
+            &json!({ "name": "Signup funnel", "steps": steps_payload }),
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let (_, _, body) = json_parts(response).await;
+    assert_eq!(body["error"], "unauthorized");
+
+    let response = send(&app, get(&funnels_uri)).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        header_of(&response, "www-authenticate").as_deref(),
+        Some("Bearer")
+    );
+    let _ = read_json(response).await;
+
+    let response = send(&app, get(&format!("{funnels_uri}/1/stats"))).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let _ = read_json(response).await;
+
+    let response = send(
+        &app,
+        request("DELETE", &format!("{funnels_uri}/1"), None, &[]),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let _ = read_json(response).await;
+
+    // Unknown site returns 404 JSON errors.
+    let response = send(
+        &app,
+        post_json(
+            "/api/sites/ps_missing/funnels",
+            &json!({ "name": "Signup funnel", "steps": steps_payload }),
+            &auth,
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let (_, _, body) = json_parts(response).await;
+    assert_eq!(body["error"], "site not found");
+
+    for request in [
+        get_with("/api/sites/ps_missing/funnels", &auth),
+        get_with("/api/sites/ps_missing/funnels/1/stats", &auth),
+        request("DELETE", "/api/sites/ps_missing/funnels/1", None, &auth),
+    ] {
+        let response = send(&app, request).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let (_, _, body) = json_parts(response).await;
+        assert_eq!(body["error"], "site not found");
+    }
+
+    // Validation errors return structured JSON 400 responses.
+    let nine_steps: Vec<Value> = (0..9)
+        .map(|index| json!({ "kind": "event", "target": format!("step_{index}") }))
+        .collect();
+    let invalid_payloads = [
+        json!({ "name": "   ", "steps": steps_payload }),
+        json!({ "name": "x".repeat(65), "steps": steps_payload }),
+        json!({ "name": "Empty", "steps": [] }),
+        json!({ "name": "One step", "steps": [{ "kind": "event", "target": "signup" }] }),
+        json!({ "name": "Too many", "steps": nine_steps }),
+        json!({ "name": "Bad kind", "steps": [
+            { "kind": "click", "target": "signup" },
+            { "kind": "event", "target": "signup" }
+        ] }),
+        json!({ "name": "Empty target", "steps": [
+            { "kind": "event", "target": "signup" },
+            { "kind": "path", "target": "   " }
+        ] }),
+        json!({ "name": "Missing steps" }),
+        json!({ "steps": steps_payload }),
+    ];
+    for payload in invalid_payloads {
+        let response = send(&app, post_json(&funnels_uri, &payload, &auth)).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "payload: {payload}"
+        );
+        let (_, headers, body) = json_parts(response).await;
+        assert!(
+            headers
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .starts_with("application/json"),
+            "payload {payload} returned non-JSON error"
+        );
+        assert!(body["error"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty()));
+    }
+
+    // Malformed JSON maps to a JSON 400.
+    let response = send(
+        &app,
+        request(
+            "POST",
+            &funnels_uri,
+            Some("{not valid json".to_string()),
+            &[
+                ("content-type", "application/json"),
+                ("authorization", AUTH_BEARER),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let (_, _, body) = json_parts(response).await;
+    assert!(body["error"].as_str().unwrap().contains("invalid JSON"));
+
+    // Create a funnel; name, step kinds and targets are normalized.
+    let (status, _, funnel) = json_parts(
+        send(
+            &app,
+            post_json(
+                &funnels_uri,
+                &json!({
+                    "name": "  Signup funnel  ",
+                    "steps": [
+                        { "kind": " PATH ", "target": " /pricing " },
+                        { "kind": "EVENT", "target": " signup " }
+                    ]
+                }),
+                &auth,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let funnel_id = funnel["id"].as_i64().expect("funnel id");
+    assert!(funnel_id > 0);
+    assert_eq!(funnel["name"], "Signup funnel");
+    assert_eq!(
+        funnel["steps"],
+        json!([
+            { "kind": "path", "target": "/pricing" },
+            { "kind": "event", "target": "signup" }
+        ])
+    );
+    assert!(funnel["created_at"].as_str().unwrap().ends_with('Z'));
+    assert!(funnel.get("site_id").is_none());
+
+    let (status, _, checkout) = json_parts(
+        send(
+            &app,
+            post_json(
+                &funnels_uri,
+                &json!({
+                    "name": "Checkout",
+                    "steps": [
+                        { "kind": "path", "target": "/" },
+                        { "kind": "path", "target": "/cart" },
+                        { "kind": "event", "target": "buy" }
+                    ]
+                }),
+                &auth,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let checkout_id = checkout["id"].as_i64().unwrap();
+    assert_eq!(checkout["steps"].as_array().unwrap().len(), 3);
+
+    // Duplicate funnel name for the same site returns 409.
+    let response = send(
+        &app,
+        post_json(
+            &funnels_uri,
+            &json!({ "name": "Signup funnel", "steps": steps_payload }),
+            &auth,
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let (_, _, body) = json_parts(response).await;
+    assert!(body["error"].as_str().unwrap().contains("already exists"));
+
+    // List funnels with last-step summary for the default range (no events).
+    let response = send(&app, get_with(&funnels_uri, &auth)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let list = read_json(response).await;
+    let items = list.as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["id"], json!(funnel_id));
+    assert_eq!(items[0]["name"], "Signup funnel");
+    assert_eq!(items[0]["steps"], funnel["steps"]);
+    assert_eq!(items[0]["created_at"], funnel["created_at"]);
+    assert_eq!(items[0]["total_sessions"], 0);
+    assert_eq!(items[0]["conversions"], 0);
+    assert_eq!(items[0]["conversion_rate"], 0.0);
+    assert_eq!(items[1]["id"], json!(checkout_id));
+    assert_eq!(items[1]["name"], "Checkout");
+
+    // X-API-Token also works; invalid ranges are rejected.
+    let response = send(&app, get_with(&funnels_uri, &[("x-api-token", TEST_TOKEN)])).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = read_json(response).await;
+    let response = send(
+        &app,
+        get_with(&format!("{funnels_uri}?from=bad-date&to=2026-01-01"), &auth),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let (_, _, body) = json_parts(response).await;
+    assert!(body["error"]
+        .as_str()
+        .is_some_and(|message| !message.is_empty()));
+
+    // Stats for one funnel: empty range, unknown funnel, invalid dates.
+    let stats_uri = format!("{funnels_uri}/{funnel_id}/stats");
+    let (status, _, stats) = json_parts(
+        send(
+            &app,
+            get_with(&format!("{stats_uri}?from=2026-01-10&to=2026-01-10"), &auth),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        stats,
+        json!({
+            "funnel_id": funnel_id,
+            "name": "Signup funnel",
+            "steps": [
+                {
+                    "index": 0,
+                    "kind": "path",
+                    "target": "/pricing",
+                    "sessions": 0,
+                    "conversion_rate": 0.0
+                },
+                {
+                    "index": 1,
+                    "kind": "event",
+                    "target": "signup",
+                    "sessions": 0,
+                    "conversion_rate": 0.0
+                }
+            ],
+            "total_sessions": 0
+        })
+    );
+
+    let response = send(
+        &app,
+        get_with(&format!("{funnels_uri}/999999/stats"), &auth),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let (_, _, body) = json_parts(response).await;
+    assert_eq!(body["error"], "funnel not found");
+
+    let response = send(
+        &app,
+        get_with(&format!("{stats_uri}?from=bad&to=2026-01-10"), &auth),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let _ = read_json(response).await;
+
+    // Deleting unknown funnels returns 404; deleting without a token is 401.
+    let response = send(
+        &app,
+        request("DELETE", &format!("{funnels_uri}/999999"), None, &auth),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let (_, _, body) = json_parts(response).await;
+    assert_eq!(body["error"], "funnel not found");
+
+    let response = send(
+        &app,
+        request("DELETE", &format!("{funnels_uri}/{funnel_id}"), None, &[]),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        state
+            .db
+            .list_funnels(state.db.find_site(&site_id).unwrap().unwrap().id)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Delete an existing funnel -> 204, then 404 on repeat.
+    let response = send(
+        &app,
+        request("DELETE", &format!("{funnels_uri}/{funnel_id}"), None, &auth),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(read_text(response).await.is_empty());
+
+    let response = send(
+        &app,
+        request("DELETE", &format!("{funnels_uri}/{funnel_id}"), None, &auth),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = send(&app, get_with(&funnels_uri, &auth)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let list = read_json(response).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["id"], json!(checkout_id));
+
+    // Funnel names are scoped per site: the same name is allowed elsewhere and
+    // a funnel cannot be deleted or inspected through another site's URL.
+    let second_site = create_site(&app, &auth, "Second", "second.example").await;
+    let second_id = second_site["site_id"].as_str().unwrap();
+    let second_funnels_uri = format!("/api/sites/{second_id}/funnels");
+    let response = send(
+        &app,
+        post_json(
+            &second_funnels_uri,
+            &json!({ "name": "Signup funnel", "steps": steps_payload }),
+            &auth,
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let _ = read_json(response).await;
+
+    let response = send(
+        &app,
+        request(
+            "DELETE",
+            &format!("{second_funnels_uri}/{checkout_id}"),
+            None,
+            &auth,
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = send(
+        &app,
+        get_with(&format!("{second_funnels_uri}/{checkout_id}/stats"), &auth),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = send(&app, get_with(&funnels_uri, &auth)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let list = read_json(response).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["id"], json!(checkout_id));
+
+    // Without an admin token the funnel API is open (development mode).
+    let (open_app, _open_state) = make_app(None);
+    let open_site = create_site(&open_app, &[], "Open", "open-funnels.example").await;
+    let open_id = open_site["site_id"].as_str().unwrap();
+    let open_uri = format!("/api/sites/{open_id}/funnels");
+    let response = send(
+        &open_app,
+        post_json(
+            &open_uri,
+            &json!({
+                "name": "Open funnel",
+                "steps": [
+                    { "kind": "path", "target": "/" },
+                    { "kind": "event", "target": "signup" }
+                ]
+            }),
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = read_json(response).await;
+    let open_funnel_id = created["id"].as_i64().unwrap();
+    let response = send(&open_app, get(&open_uri)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let list = read_json(response).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    let response = send(
+        &open_app,
+        get(&format!("{open_uri}/{open_funnel_id}/stats")),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let stats = read_json(response).await;
+    assert_eq!(stats["funnel_id"], json!(open_funnel_id));
+    let response = send(
+        &open_app,
+        request("DELETE", &format!("{open_uri}/{open_funnel_id}"), None, &[]),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn funnel_stats_track_order_sessions_rates_and_date_ranges() {
+    let (app, state) = make_app(Some(TEST_TOKEN));
+    let auth = [("authorization", AUTH_BEARER)];
+    let site = create_site(&app, &auth, "Funnel Stats", "funnelstats.example").await;
+    let site_id = site["site_id"].as_str().unwrap().to_string();
+    let record = state.db.find_site(&site_id).unwrap().unwrap();
+    let funnels_uri = format!("/api/sites/{site_id}/funnels");
+
+    let (status, _, funnel) = json_parts(
+        send(
+            &app,
+            post_json(
+                &funnels_uri,
+                &json!({
+                    "name": "Signup flow",
+                    "steps": [
+                        { "kind": "path", "target": "/pricing" },
+                        { "kind": "event", "target": "signup" },
+                        { "kind": "path", "target": "/thanks" }
+                    ]
+                }),
+                &auth,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let funnel_id = funnel["id"].as_i64().unwrap();
+    let stats_uri = format!("{funnels_uri}/{funnel_id}/stats");
+
+    let day = "2026-01-10";
+    let ev = |kind: &str, name: Option<&str>, path: &str, session: &str, day: &str, time: &str| {
+        stored_event_at(
+            kind,
+            name,
+            path,
+            "visitor",
+            session,
+            day,
+            &format!("{day}T{time}Z"),
+        )
+    };
+    let rows = vec![
+        // Complete session.
+        ev("pageview", None, "/pricing", "full", day, "10:00:00"),
+        ev("event", Some("signup"), "/pricing", "full", day, "10:00:05"),
+        ev("pageview", None, "/thanks", "full", day, "10:00:10"),
+        // Repeated events still advance each step once.
+        ev("pageview", None, "/pricing", "repeat", day, "10:00:00"),
+        ev("pageview", None, "/pricing", "repeat", day, "10:00:01"),
+        ev(
+            "event",
+            Some("signup"),
+            "/pricing",
+            "repeat",
+            day,
+            "10:00:02",
+        ),
+        ev(
+            "event",
+            Some("signup"),
+            "/pricing",
+            "repeat",
+            day,
+            "10:00:03",
+        ),
+        ev("pageview", None, "/thanks", "repeat", day, "10:00:04"),
+        // Wrong order: signup happens before the pricing pageview.
+        ev(
+            "event",
+            Some("signup"),
+            "/pricing",
+            "broken",
+            day,
+            "10:00:00",
+        ),
+        ev("pageview", None, "/pricing", "broken", day, "10:00:05"),
+        // Stops after step 1.
+        ev("pageview", None, "/pricing", "partial", day, "10:00:00"),
+        ev(
+            "event",
+            Some("signup"),
+            "/pricing",
+            "partial",
+            day,
+            "10:00:02",
+        ),
+        // Same created_at: earlier insert (smaller id) comes first.
+        ev("pageview", None, "/pricing", "tie_ok", day, "11:00:00"),
+        ev(
+            "event",
+            Some("signup"),
+            "/pricing",
+            "tie_ok",
+            day,
+            "11:00:00",
+        ),
+        // Same created_at in reverse order: signup is inserted first.
+        ev(
+            "event",
+            Some("signup"),
+            "/pricing",
+            "tie_reverse",
+            day,
+            "11:00:00",
+        ),
+        ev("pageview", None, "/pricing", "tie_reverse", day, "11:00:00"),
+        // Unrelated session counts in total_sessions only.
+        ev("pageview", None, "/about", "unrelated", day, "10:00:00"),
+        // Complete session on the next day.
+        ev(
+            "pageview",
+            None,
+            "/pricing",
+            "day11",
+            "2026-01-11",
+            "09:00:00",
+        ),
+        ev(
+            "event",
+            Some("signup"),
+            "/pricing",
+            "day11",
+            "2026-01-11",
+            "09:00:05",
+        ),
+        ev(
+            "pageview",
+            None,
+            "/thanks",
+            "day11",
+            "2026-01-11",
+            "09:00:10",
+        ),
+        // Cross-day session: step 0 on day 11, steps 1-2 on day 12.
+        ev(
+            "pageview",
+            None,
+            "/pricing",
+            "cross",
+            "2026-01-11",
+            "23:50:00",
+        ),
+        ev(
+            "event",
+            Some("signup"),
+            "/pricing",
+            "cross",
+            "2026-01-12",
+            "00:05:00",
+        ),
+        ev(
+            "pageview",
+            None,
+            "/thanks",
+            "cross",
+            "2026-01-12",
+            "00:05:10",
+        ),
+        // Session outside the main ranges.
+        ev(
+            "pageview",
+            None,
+            "/pricing",
+            "outside",
+            "2026-02-01",
+            "12:00:00",
+        ),
+        ev(
+            "event",
+            Some("signup"),
+            "/pricing",
+            "outside",
+            "2026-02-01",
+            "12:00:05",
+        ),
+        ev(
+            "pageview",
+            None,
+            "/thanks",
+            "outside",
+            "2026-02-01",
+            "12:00:10",
+        ),
+    ];
+    for row in &rows {
+        state.db.insert_event(record.id, row).unwrap();
+    }
+
+    // Another site's matching events must not leak into this site's funnels.
+    let other_site = create_site(&app, &auth, "Other", "other-funnel.example").await;
+    let other_id = other_site["site_id"].as_str().unwrap();
+    let other_record = state.db.find_site(other_id).unwrap().unwrap();
+    for row in [
+        ev("pageview", None, "/pricing", "other", day, "10:00:00"),
+        ev(
+            "event",
+            Some("signup"),
+            "/pricing",
+            "other",
+            day,
+            "10:00:05",
+        ),
+        ev("pageview", None, "/thanks", "other", day, "10:00:10"),
+    ] {
+        state.db.insert_event(other_record.id, &row).unwrap();
+    }
+    let (status, _, other_funnel) = json_parts(
+        send(
+            &app,
+            post_json(
+                &format!("/api/sites/{other_id}/funnels"),
+                &json!({
+                    "name": "Signup flow",
+                    "steps": [
+                        { "kind": "path", "target": "/pricing" },
+                        { "kind": "event", "target": "signup" },
+                        { "kind": "path", "target": "/thanks" }
+                    ]
+                }),
+                &auth,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let other_funnel_id = other_funnel["id"].as_i64().unwrap();
+
+    // Day 10 only: 7 sessions; 6 -> 4 -> 2.
+    let (status, _, stats) = json_parts(
+        send(
+            &app,
+            get_with(&format!("{stats_uri}?from=2026-01-10&to=2026-01-10"), &auth),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stats["funnel_id"], json!(funnel_id));
+    assert_eq!(stats["name"], "Signup flow");
+    assert_eq!(
+        stats["steps"],
+        json!([
+            {
+                "index": 0,
+                "kind": "path",
+                "target": "/pricing",
+                "sessions": 6,
+                "conversion_rate": 1.0
+            },
+            {
+                "index": 1,
+                "kind": "event",
+                "target": "signup",
+                "sessions": 4,
+                "conversion_rate": 0.6667
+            },
+            {
+                "index": 2,
+                "kind": "path",
+                "target": "/thanks",
+                "sessions": 2,
+                "conversion_rate": 0.3333
+            }
+        ])
+    );
+    assert_eq!(stats["total_sessions"], 7);
+
+    // Day 11 only: the day-11 session and the cross-day session both reach
+    // step 0; only the day-11 session completes steps 1-2.
+    let (status, _, stats) = json_parts(
+        send(
+            &app,
+            get_with(&format!("{stats_uri}?from=2026-01-11&to=2026-01-11"), &auth),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        stats["steps"],
+        json!([
+            {
+                "index": 0,
+                "kind": "path",
+                "target": "/pricing",
+                "sessions": 2,
+                "conversion_rate": 1.0
+            },
+            {
+                "index": 1,
+                "kind": "event",
+                "target": "signup",
+                "sessions": 1,
+                "conversion_rate": 0.5
+            },
+            {
+                "index": 2,
+                "kind": "path",
+                "target": "/thanks",
+                "sessions": 1,
+                "conversion_rate": 0.5
+            }
+        ])
+    );
+    assert_eq!(stats["total_sessions"], 2);
+
+    // Day 12 only: only the second half of the cross-day session is in range,
+    // so it counts in total_sessions but cannot pass step 0.
+    let (status, _, stats) = json_parts(
+        send(
+            &app,
+            get_with(&format!("{stats_uri}?from=2026-01-12&to=2026-01-12"), &auth),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stats["total_sessions"], 1);
+    assert_eq!(stats["steps"][0]["sessions"], 0);
+    assert_eq!(stats["steps"][1]["sessions"], 0);
+    assert_eq!(stats["steps"][2]["sessions"], 0);
+    for step in stats["steps"].as_array().unwrap() {
+        assert_eq!(step["conversion_rate"], 0.0);
+    }
+
+    // Day 10..11: 9 sessions; 8 -> 5 -> 3.
+    let (status, _, stats) = json_parts(
+        send(
+            &app,
+            get_with(&format!("{stats_uri}?from=2026-01-10&to=2026-01-11"), &auth),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stats["total_sessions"], 9);
+    assert_eq!(stats["steps"][0]["sessions"], 8);
+    assert_eq!(stats["steps"][0]["conversion_rate"], 1.0);
+    assert_eq!(stats["steps"][1]["sessions"], 5);
+    assert_eq!(stats["steps"][1]["conversion_rate"], 0.625);
+    assert_eq!(stats["steps"][2]["sessions"], 3);
+    assert_eq!(stats["steps"][2]["conversion_rate"], 0.375);
+
+    // Day 10..12: the cross-day session now completes all steps; it is not
+    // double-counted in total_sessions (9 sessions; 8 -> 6 -> 4).
+    let (status, _, stats) = json_parts(
+        send(
+            &app,
+            get_with(&format!("{stats_uri}?from=2026-01-10&to=2026-01-12"), &auth),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stats["total_sessions"], 9);
+    assert_eq!(stats["steps"][0]["sessions"], 8);
+    assert_eq!(stats["steps"][1]["sessions"], 6);
+    assert_eq!(stats["steps"][1]["conversion_rate"], 0.75);
+    assert_eq!(stats["steps"][2]["sessions"], 4);
+    assert_eq!(stats["steps"][2]["conversion_rate"], 0.5);
+
+    // February range isolates the outside session.
+    let (status, _, stats) = json_parts(
+        send(
+            &app,
+            get_with(&format!("{stats_uri}?from=2026-02-01&to=2026-02-01"), &auth),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stats["total_sessions"], 1);
+    assert_eq!(stats["steps"][0]["sessions"], 1);
+    assert_eq!(stats["steps"][1]["sessions"], 1);
+    assert_eq!(stats["steps"][2]["sessions"], 1);
+    assert_eq!(stats["steps"][2]["conversion_rate"], 1.0);
+
+    // Range with no events: zero sessions and 0.0 rates.
+    let (status, _, stats) = json_parts(
+        send(
+            &app,
+            get_with(&format!("{stats_uri}?from=2027-01-01&to=2027-01-01"), &auth),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stats["total_sessions"], 0);
+    assert_eq!(stats["steps"][0]["sessions"], 0);
+    assert_eq!(stats["steps"][0]["conversion_rate"], 0.0);
+    assert_eq!(stats["steps"][2]["sessions"], 0);
+    assert_eq!(stats["steps"][2]["conversion_rate"], 0.0);
+
+    // The other site sees only its own events.
+    let (status, _, other_stats) = json_parts(
+        send(
+            &app,
+            get_with(
+                &format!(
+                    "/api/sites/{other_id}/funnels/{other_funnel_id}/stats?from=2026-01-10&to=2026-01-10"
+                ),
+                &auth,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(other_stats["total_sessions"], 1);
+    assert_eq!(other_stats["steps"][0]["sessions"], 1);
+    assert_eq!(other_stats["steps"][1]["sessions"], 1);
+    assert_eq!(other_stats["steps"][2]["sessions"], 1);
+
+    // List summaries use the last step for conversions and conversion rate.
+    let response = send(
+        &app,
+        get_with(
+            &format!("{funnels_uri}?from=2026-01-10&to=2026-01-11"),
+            &auth,
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let list = read_json(response).await;
+    let items = list.as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], json!(funnel_id));
+    assert_eq!(items[0]["name"], "Signup flow");
+    assert_eq!(items[0]["steps"].as_array().unwrap().len(), 3);
+    assert_eq!(items[0]["total_sessions"], 9);
+    assert_eq!(items[0]["conversions"], 3);
+    assert_eq!(items[0]["conversion_rate"], 0.375);
+}
+
+#[tokio::test]
+async fn dashboard_shows_funnels_and_ui_forms_manage_funnels_in_open_mode() {
+    let (app, state) = make_app(None);
+    let site = state
+        .db
+        .create_site("UI Funnels", "uifunnels.example")
+        .unwrap();
+    let record = state.db.find_site(&site.site_id).unwrap().unwrap();
+    let today = today_string();
+    let at = |time: &str| format!("{today}T{time}Z");
+    for row in [
+        stored_event_at(
+            "pageview",
+            None,
+            "/",
+            "uv_a",
+            "us_a",
+            &today,
+            &at("10:00:00"),
+        ),
+        stored_event_at(
+            "pageview",
+            None,
+            "/pricing",
+            "uv_a",
+            "us_a",
+            &today,
+            &at("10:00:02"),
+        ),
+        stored_event_at(
+            "event",
+            Some("signup"),
+            "/pricing",
+            "uv_a",
+            "us_a",
+            &today,
+            &at("10:00:05"),
+        ),
+        stored_event_at(
+            "pageview",
+            None,
+            "/",
+            "uv_b",
+            "us_b",
+            &today,
+            &at("10:00:00"),
+        ),
+    ] {
+        state.db.insert_event(record.id, &row).unwrap();
+    }
+
+    let dashboard_uri = format!("/sites/{}", site.site_id);
+    let funnels_uri = format!("/sites/{}/funnels", site.site_id);
+
+    // Dashboard renders the Funnels section and add form.
+    let response = send(&app, get(&dashboard_uri)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = read_text(response).await;
+    assert!(html.contains("Funnels"));
+    assert!(html.contains("No funnels configured yet."));
+    assert!(html.contains(&format!("method=\"post\" action=\"{funnels_uri}\"")));
+    assert!(html.contains("name=\"name\""));
+    assert!(html.contains("name=\"steps\""));
+    assert!(html.contains("Add funnel"));
+
+    // Add a funnel through the HTML form endpoint (one kind:target per line).
+    let response = send(
+        &app,
+        post_form(
+            &funnels_uri,
+            "name=Signup+funnel&steps=path%3A%2F%0Apath%3A%2Fpricing%0Aevent%3Asignup",
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        header_of(&response, "location").as_deref(),
+        Some(dashboard_uri.as_str())
+    );
+
+    let funnels = state.db.list_funnels(record.id).unwrap();
+    assert_eq!(funnels.len(), 1);
+    assert_eq!(funnels[0].name, "Signup funnel");
+    assert_eq!(
+        funnels[0].steps,
+        vec![
+            pulsedock::db::FunnelStep {
+                kind: "path".to_string(),
+                target: "/".to_string(),
+            },
+            pulsedock::db::FunnelStep {
+                kind: "path".to_string(),
+                target: "/pricing".to_string(),
+            },
+            pulsedock::db::FunnelStep {
+                kind: "event".to_string(),
+                target: "signup".to_string(),
+            },
+        ]
+    );
+    let funnel_id = funnels[0].id;
+
+    // Dashboard lists the funnel with its steps, last-step conversions and
+    // delete control.
+    let response = send(&app, get(&dashboard_uri)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = read_text(response).await;
+    for needle in [
+        "Funnels",
+        "Signup funnel",
+        "path:/",
+        "path:/pricing",
+        "event:signup",
+        "50,0 %",
+        "Add funnel",
+    ] {
+        assert!(html.contains(needle), "dashboard is missing {needle:?}");
+    }
+    assert!(html.contains(&format!(
+        "action=\"/sites/{}/funnels/{funnel_id}/delete\"",
+        site.site_id
+    )));
+
+    // Duplicate names, invalid steps and malformed lines are rejected.
+    let response = send(
+        &app,
+        post_form(
+            &funnels_uri,
+            "name=Signup+funnel&steps=path%3A%2F%0Aevent%3Asignup",
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let html = read_text(response).await;
+    assert!(html.contains("already exists"));
+    assert_eq!(state.db.list_funnels(record.id).unwrap().len(), 1);
+
+    let response = send(
+        &app,
+        post_form(&funnels_uri, "name=&steps=path%3A%2F%0Aevent%3Asignup"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let html = read_text(response).await;
+    assert!(html.contains("name is required"));
+
+    let response = send(
+        &app,
+        post_form(&funnels_uri, "name=One+step&steps=path%3A%2F"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let html = read_text(response).await;
+    assert!(html.contains("between 2 and 8 steps"));
+
+    let response = send(
+        &app,
+        post_form(&funnels_uri, "name=Broken&steps=path%3A%2F%0Anocolon"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let html = read_text(response).await;
+    assert!(html.contains("kind:target"));
+
+    let response = send(
+        &app,
+        post_form(
+            &funnels_uri,
+            "name=Broken&steps=path%3A%2F%0Aclick%3Asignup",
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(state.db.list_funnels(record.id).unwrap().len(), 1);
+
+    let response = send(&app, post_form(&funnels_uri, "name=Missing")).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(state.db.list_funnels(record.id).unwrap().len(), 1);
+
+    // Unknown site on the form endpoint returns an HTML 404.
+    let response = send(
+        &app,
+        post_form(
+            "/sites/ps_missing/funnels",
+            "name=Signup&steps=path%3A%2F%0Aevent%3Asignup",
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let html = read_text(response).await;
+    assert!(html.contains("Site not found"));
+
+    // HTML escaping is preserved in the rendered funnel table.
+    let response = send(
+        &app,
+        post_form(
+            &funnels_uri,
+            "name=%3Cscript%3Ealert(1)%3C%2Fscript%3E&steps=path%3A%2F%0Aevent%3Asignup",
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let response = send(&app, get(&dashboard_uri)).await;
+    let html = read_text(response).await;
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(!html.contains("<script>alert(1)</script>"));
+    assert_eq!(state.db.list_funnels(record.id).unwrap().len(), 2);
+
+    // Delete through the form endpoint; repeat delete returns 404.
+    let delete_uri = format!("/sites/{}/funnels/{funnel_id}/delete", site.site_id);
+    let response = send(&app, post_form(&delete_uri, "")).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        header_of(&response, "location").as_deref(),
+        Some(dashboard_uri.as_str())
+    );
+    assert!(state
+        .db
+        .list_funnels(record.id)
+        .unwrap()
+        .iter()
+        .all(|funnel| funnel.id != funnel_id));
+
+    let response = send(&app, post_form(&delete_uri, "")).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let html = read_text(response).await;
+    assert!(html.contains("Funnel not found"));
+
+    let response = send(&app, get(&dashboard_uri)).await;
+    let html = read_text(response).await;
+    assert!(!html.contains("Signup funnel"));
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+}
+
+#[tokio::test]
+async fn ui_funnel_forms_are_locked_when_admin_token_is_configured() {
+    let (app, state) = make_app(Some(TEST_TOKEN));
+    let site = state
+        .db
+        .create_site("Locked funnels", "locked-funnels.example")
+        .unwrap();
+    let record = state.db.find_site(&site.site_id).unwrap().unwrap();
+    let funnel = state
+        .db
+        .create_funnel(
+            record.id,
+            "Signup funnel",
+            &[
+                pulsedock::db::FunnelStep {
+                    kind: "path".to_string(),
+                    target: "/".to_string(),
+                },
+                pulsedock::db::FunnelStep {
+                    kind: "event".to_string(),
+                    target: "signup".to_string(),
+                },
+            ],
+        )
+        .unwrap();
+
+    // Funnel list remains visible, but forms are hidden and management is locked.
+    let response = send(&app, get(&format!("/sites/{}", site.site_id))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = read_text(response).await;
+    assert!(html.contains("Funnels"));
+    assert!(html.contains("Signup funnel"));
+    assert!(html.contains("path:/"));
+    assert!(html.contains("event:signup"));
+    assert!(html.contains("Funnel management is locked"));
+    assert!(!html.contains(&format!("action=\"/sites/{}/funnels\"", site.site_id)));
+    assert!(!html.contains(&format!(
+        "/sites/{}/funnels/{}/delete",
+        site.site_id, funnel.id
+    )));
+
+    // Form POST endpoints reject changes when the admin token is configured.
+    let response = send(
+        &app,
+        post_form(
+            &format!("/sites/{}/funnels", site.site_id),
+            "name=Other&steps=path%3A%2F%0Aevent%3Aother",
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let html = read_text(response).await;
+    assert!(html.contains("Funnel management is locked"));
+    assert_eq!(state.db.list_funnels(record.id).unwrap().len(), 1);
+
+    let response = send(
+        &app,
+        post_form(
+            &format!("/sites/{}/funnels/{}/delete", site.site_id, funnel.id),
+            "",
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let html = read_text(response).await;
+    assert!(html.contains("Funnel management is locked"));
+    assert_eq!(state.db.list_funnels(record.id).unwrap().len(), 1);
 }
