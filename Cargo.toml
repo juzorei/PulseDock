@@ -1,6 +1,6 @@
 [package]
 name = "pulsedock"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.80"
 description = "Cookieless web analytics in a single self-hosted Rust binary"
