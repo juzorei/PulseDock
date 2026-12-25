@@ -554,6 +554,93 @@ async fn site_creation_validates_and_normalizes_input() {
 }
 
 #[tokio::test]
+async fn repeated_dates_return_json_errors_on_every_stats_route() {
+    let (app, state) = make_app(None);
+    let id = state.db.create_site("Dates", "dates.test").unwrap().site_id;
+    let root = format!("/api/sites/{id}");
+    let body = json!({"name":"Order", "steps":[{"kind":"path", "target":"/"}, {"kind":"event", "target":"buy"}]});
+    let funnel =
+        read_json(send(&app, post_json(&format!("{root}/funnels"), &body, &[])).await).await;
+    let detail = format!("funnels/{}/stats", funnel["id"].as_i64().unwrap());
+    for route in ["stats", "goals", "funnels", &detail] {
+        for query in [
+            "from=2026-03-01&from=2026-03-01",
+            "to=2026-03-01&%74o=2026-03-02",
+        ] {
+            let response = send(&app, get(&format!("{root}/{route}?{query}"))).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(header_of(&response, "content-type")
+                .unwrap()
+                .starts_with("application/json"));
+            assert!(read_json(response).await["error"]
+                .as_str()
+                .unwrap()
+                .contains("once"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn repeated_dates_show_the_default_dashboard_and_notice() {
+    let (app, state) = make_app(None);
+    let id = state.db.create_site("Dates", "dates.test").unwrap().site_id;
+    for field in ["from", "to"] {
+        let response = send(
+            &app,
+            get(&format!(
+                "/sites/{id}?{field}=2020-01-01&{field}=2020-01-02"
+            )),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = read_text(response).await;
+        assert!(html.contains("Period not applied") && html.contains("Showing the last 30 days"));
+        assert!(html.contains(&format!("name=\"to\" value=\"{}\"", today_string())));
+        assert!(html.contains(&format!(
+            "name=\"from\" value=\"{}\"",
+            today_utc() - Duration::days(29)
+        )));
+    }
+}
+
+#[tokio::test]
+async fn unreachable_targets_are_rejected_by_api_and_forms_without_saving() {
+    let (app, state) = make_app(None);
+    let id = state
+        .db
+        .create_site("Targets", "targets.test")
+        .unwrap()
+        .site_id;
+    for (route, body, form, hint) in [
+        (
+            "goals",
+            json!({"name":"Goal", "kind":"path", "target":"/pay?x"}),
+            "name=Goal&kind=path&target=%2Fpay%3Fx",
+            "?",
+        ),
+        (
+            "funnels",
+            json!({"name":"Order", "steps":[{"kind":"path", "target":"/"}, {"kind":"path", "target":"cart"}]}),
+            "name=Order&steps=path%3A%2F%0Apath%3Acart",
+            "step 2",
+        ),
+    ] {
+        let uri = format!("/sites/{id}/{route}");
+        let api = format!("/api{uri}");
+        let response = send(&app, post_json(&api, &body, &[])).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(read_json(response).await["error"]
+            .as_str()
+            .unwrap()
+            .contains(hint));
+        let response = send(&app, post_form(&uri, form)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(read_text(response).await.contains(hint));
+        assert_eq!(read_json(send(&app, get(&api)).await).await, json!([]));
+    }
+}
+
+#[tokio::test]
 async fn event_ingestion_stats_tops_and_date_ranges() {
     let (app, state) = make_app(Some(TEST_TOKEN));
     let site = create_site(

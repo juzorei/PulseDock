@@ -684,11 +684,36 @@ pub fn now_rfc3339() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
+/// Targets are exact matches. Reject values ingestion would change or truncate.
+fn normalize_target(kind: &str, target: &str) -> Result<(String, String), String> {
+    use crate::ingest::{normalize_path, EVENT_NAME_MAX_CHARS, PATH_MAX_CHARS};
+
+    let kind = kind.trim().to_ascii_lowercase();
+    let limit = match kind.as_str() {
+        "event" => EVENT_NAME_MAX_CHARS,
+        "path" => PATH_MAX_CHARS,
+        _ => return Err("kind must be \"event\" or \"path\"".into()),
+    };
+    let target = target.trim();
+    if target.is_empty() {
+        return Err("target is required".into());
+    }
+    if target.chars().count() > limit {
+        return Err(format!("{kind} target must be at most {limit} characters"));
+    }
+    if kind == "path" && normalize_path(Some(target), None) != target {
+        return Err(
+            "path target must start with / and contain no query (?) or fragment (#)".into(),
+        );
+    }
+    Ok((kind, target.to_string()))
+}
+
 /// Validate and normalize goal fields.
 ///
 /// * `name` is trimmed and must be 1..=64 characters;
 /// * `kind` is trimmed, lowercased and must be `event` or `path`;
-/// * `target` is trimmed and must be non-empty.
+/// * `target` is trimmed and must be a valid event name or an already normalized path.
 pub fn normalize_goal_fields(
     name: &str,
     kind: &str,
@@ -703,15 +728,8 @@ pub fn normalize_goal_fields(
             "name must be at most {GOAL_NAME_MAX_CHARS} characters"
         ));
     }
-    let kind = kind.trim().to_ascii_lowercase();
-    if kind != "event" && kind != "path" {
-        return Err("kind must be \"event\" or \"path\"".to_string());
-    }
-    let target = target.trim();
-    if target.is_empty() {
-        return Err("target is required".to_string());
-    }
-    Ok((name.to_string(), kind, target.to_string()))
+    let (kind, target) = normalize_target(kind, target)?;
+    Ok((name.to_string(), kind, target))
 }
 
 /// Validate and normalize funnel fields.
@@ -719,7 +737,7 @@ pub fn normalize_goal_fields(
 /// * `name` is trimmed and must be 1..=64 characters;
 /// * `steps` must contain 2..=8 steps;
 /// * each step `kind` is trimmed, lowercased and must be `event` or `path`;
-/// * each step `target` is trimmed and must be non-empty.
+/// * each step `target` is trimmed and must be a valid event name or an already normalized path.
 pub fn normalize_funnel_fields(
     name: &str,
     steps: &[FunnelStep],
@@ -741,21 +759,9 @@ pub fn normalize_funnel_fields(
 
     let mut normalized = Vec::with_capacity(steps.len());
     for (index, step) in steps.iter().enumerate() {
-        let kind = step.kind.trim().to_ascii_lowercase();
-        if kind != "event" && kind != "path" {
-            return Err(format!(
-                "step {}: kind must be \"event\" or \"path\"",
-                index + 1
-            ));
-        }
-        let target = step.target.trim();
-        if target.is_empty() {
-            return Err(format!("step {}: target is required", index + 1));
-        }
-        normalized.push(FunnelStep {
-            kind,
-            target: target.to_string(),
-        });
+        let (kind, target) = normalize_target(&step.kind, &step.target)
+            .map_err(|message| format!("step {}: {message}", index + 1))?;
+        normalized.push(FunnelStep { kind, target });
     }
 
     Ok((name.to_string(), normalized))
@@ -1118,6 +1124,54 @@ mod tests {
         }
         assert!(db.list_funnels(site_id).unwrap().is_empty());
         assert_eq!(db.list_funnels(other_id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn goals_and_funnels_require_reachable_ingestion_targets() {
+        let first = FunnelStep {
+            kind: "path".into(),
+            target: "/".into(),
+        };
+        for (kind, target, hint) in [
+            ("path", "pricing".to_string(), "/"),
+            ("path", "https://example.test/pricing".to_string(), "/"),
+            ("path", "/pricing?plan=1".to_string(), "?"),
+            ("path", "/pricing#plans".to_string(), "#"),
+            ("path", format!("/{}", "я".repeat(512)), "512"),
+            ("event", "я".repeat(121), "120"),
+        ] {
+            let error = normalize_goal_fields("Goal", kind, &target).unwrap_err();
+            assert!(error.contains(hint), "{error}");
+            let steps = [
+                first.clone(),
+                FunnelStep {
+                    kind: kind.into(),
+                    target,
+                },
+            ];
+            let error = normalize_funnel_fields("Funnel", &steps).unwrap_err();
+            assert!(error.contains("step 2") && error.contains(hint), "{error}");
+        }
+        for (kind, target) in [
+            ("path", "/".to_string()),
+            ("path", format!("/{}", "я".repeat(511))),
+            ("event", "я".repeat(120)),
+            ("event", "click?#".to_string()),
+        ] {
+            let raw = format!(" {target} ");
+            assert_eq!(normalize_goal_fields("Goal", kind, &raw).unwrap().2, target);
+            let steps = [
+                first.clone(),
+                FunnelStep {
+                    kind: kind.into(),
+                    target: raw,
+                },
+            ];
+            assert_eq!(
+                normalize_funnel_fields("Funnel", &steps).unwrap().1[1].target,
+                target
+            );
+        }
     }
 
     #[test]

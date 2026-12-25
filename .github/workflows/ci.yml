@@ -13,6 +13,14 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
+  msrv:
+    name: MSRV (Rust 1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - run: cargo check --workspace --all-targets --all-features --locked
+
   check:
     name: fmt, clippy, test, build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

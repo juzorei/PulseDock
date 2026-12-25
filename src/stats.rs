@@ -482,6 +482,71 @@ fn funnel_step_matches(
     }
 }
 
+struct FunnelProgress<'a> {
+    funnel: &'a Funnel,
+    next_step: usize,
+    step_sessions: Vec<i64>,
+}
+
+impl<'a> FunnelProgress<'a> {
+    fn new(funnel: &'a Funnel) -> Self {
+        Self {
+            funnel,
+            next_step: 0,
+            step_sessions: vec![0; funnel.steps.len()],
+        }
+    }
+}
+
+/// Scan the selected events once, keeping only the current session's cursors
+/// and cumulative step counts. One event can advance each funnel at most once.
+fn count_funnel_sessions(
+    conn: &Connection,
+    site_internal_id: i64,
+    range: &DateRange,
+    progress: &mut [FunnelProgress<'_>],
+) -> rusqlite::Result<i64> {
+    if progress.is_empty() {
+        return Ok(0);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT session_id, type, name, path
+         FROM events
+         WHERE site_id = ?1 AND day >= ?2 AND day <= ?3
+         ORDER BY session_id ASC, created_at ASC, id ASC",
+    )?;
+    let mut rows = stmt.query(params![
+        site_internal_id,
+        range.from_string(),
+        range.to_string_value()
+    ])?;
+    let mut current_session = None;
+    let mut total_sessions = 0;
+    while let Some(row) = rows.next()? {
+        let session: String = row.get(0)?;
+        let event_type: String = row.get(1)?;
+        let name: Option<String> = row.get(2)?;
+        let path: Option<String> = row.get(3)?;
+        let new_session = current_session.as_ref() != Some(&session);
+        if new_session {
+            current_session = Some(session);
+            total_sessions += 1;
+        }
+        for state in progress.iter_mut() {
+            if new_session {
+                state.next_step = 0;
+            }
+            if let Some(step) = state.funnel.steps.get(state.next_step) {
+                if funnel_step_matches(step, &event_type, name.as_deref(), path.as_deref()) {
+                    state.step_sessions[state.next_step] += 1;
+                    state.next_step += 1;
+                }
+            }
+        }
+    }
+    Ok(total_sessions)
+}
+
 /// Compute per-step funnel statistics for one funnel in a date range.
 ///
 /// Only events inside the range (`day >= from AND day <= to`) are considered.
@@ -501,56 +566,14 @@ pub fn compute_funnel_stats(
     funnel: &Funnel,
     range: &DateRange,
 ) -> rusqlite::Result<FunnelStats> {
-    let from = range.from_string();
-    let to = range.to_string_value();
-
-    let total_sessions: i64 = conn.query_row(
-        "SELECT COUNT(DISTINCT session_id)
-         FROM events
-         WHERE site_id = ?1 AND day >= ?2 AND day <= ?3",
-        params![site_internal_id, &from, &to],
-        |row| row.get(0),
+    let mut progress = FunnelProgress::new(funnel);
+    let total_sessions = count_funnel_sessions(
+        conn,
+        site_internal_id,
+        range,
+        std::slice::from_mut(&mut progress),
     )?;
-
-    let mut step_sessions = vec![0_i64; funnel.steps.len()];
-    if !funnel.steps.is_empty() {
-        let mut stmt = conn.prepare(
-            "SELECT session_id, type, name, path
-             FROM events
-             WHERE site_id = ?1 AND day >= ?2 AND day <= ?3
-             ORDER BY session_id ASC, created_at ASC, id ASC",
-        )?;
-        let rows = stmt.query_map(params![site_internal_id, &from, &to], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-            ))
-        })?;
-
-        let mut current_session: Option<String> = None;
-        let mut next_step = 0_usize;
-        for row in rows {
-            let (session_id, event_type, name, path) = row?;
-            if current_session.as_deref() != Some(session_id.as_str()) {
-                current_session = Some(session_id);
-                next_step = 0;
-            }
-            if next_step < funnel.steps.len()
-                && funnel_step_matches(
-                    &funnel.steps[next_step],
-                    &event_type,
-                    name.as_deref(),
-                    path.as_deref(),
-                )
-            {
-                step_sessions[next_step] += 1;
-                next_step += 1;
-            }
-        }
-    }
-
+    let step_sessions = progress.step_sessions;
     let step0_sessions = step_sessions.first().copied().unwrap_or(0);
     let steps = funnel
         .steps
@@ -581,18 +604,21 @@ pub fn compute_funnel_summaries(
     funnels: &[Funnel],
     range: &DateRange,
 ) -> rusqlite::Result<Vec<FunnelSummary>> {
+    let mut progress: Vec<_> = funnels.iter().map(FunnelProgress::new).collect();
+    let total_sessions = count_funnel_sessions(conn, site_internal_id, range, &mut progress)?;
     let mut summaries = Vec::with_capacity(funnels.len());
-    for funnel in funnels {
-        let stats = compute_funnel_stats(conn, site_internal_id, funnel, range)?;
-        let last = stats.steps.last();
+    for state in progress {
+        let funnel = state.funnel;
+        let started = state.step_sessions.first().copied().unwrap_or(0);
+        let conversions = state.step_sessions.last().copied().unwrap_or(0);
         summaries.push(FunnelSummary {
             id: funnel.id,
             name: funnel.name.clone(),
             steps: funnel.steps.clone(),
             created_at: funnel.created_at.clone(),
-            total_sessions: stats.total_sessions,
-            conversions: last.map(|step| step.sessions).unwrap_or(0),
-            conversion_rate: last.map(|step| step.conversion_rate).unwrap_or(0.0),
+            total_sessions,
+            conversions,
+            conversion_rate: round_rate(conversions, started),
         });
     }
     Ok(summaries)
@@ -1227,6 +1253,77 @@ mod tests {
         let mut item = event(kind, name, path, "visitor", session, day, None, None);
         item.created_at = format!("{day}T{time}Z");
         item
+    }
+
+    #[test]
+    fn funnel_batch_matches_individual_stats_in_one_query() {
+        thread_local! { static STATEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+        let db = Database::open_in_memory().unwrap();
+        let site = db.create_site("Batch", "batch.test").unwrap();
+        let id = db.find_site(&site.site_id).unwrap().unwrap().id;
+        let path = FunnelStep {
+            kind: "path".into(),
+            target: "/".into(),
+        };
+        let buy = FunnelStep {
+            kind: "event".into(),
+            target: "buy".into(),
+        };
+        let forward = db
+            .create_funnel(id, "Buy", &[path.clone(), buy.clone()])
+            .unwrap();
+        let reverse = db
+            .create_funnel(id, "Reverse", &[buy.clone(), path])
+            .unwrap();
+        let repeat = db.create_funnel(id, "Twice", &[buy.clone(), buy]).unwrap();
+        let funnels = [reverse, forward, repeat];
+        let first = "2026-01-01";
+        let second = "2026-01-02";
+        for row in [
+            event_at("pageview", None, "/", "a", first, "10:00:00"),
+            event_at("event", Some("buy"), "/", "a", first, "10:00:00"),
+            event_at("event", Some("buy"), "/", "a", first, "10:00:00"),
+            event_at("pageview", None, "/", "b", first, "12:00:00"),
+            event_at("event", Some("buy"), "/", "b", first, "11:00:00"),
+            event_at("pageview", None, "/", "c", first, "23:59:59"),
+            event_at("event", Some("buy"), "/", "c", second, "00:00:01"),
+            event_at("event", Some("other"), "/", "d", first, "10:00:00"),
+        ] {
+            db.insert_event(id, &row).unwrap();
+        }
+        let mut conn = db.lock().unwrap();
+        for (from, to, total, expected) in [
+            (first, first, 4, [(1, 0.5), (1, 0.3333), (1, 0.5)]),
+            (first, second, 4, [(1, 0.3333), (2, 0.6667), (1, 0.3333)]),
+            (second, second, 1, [(0, 0.0); 3]),
+            ("2026-01-03", "2026-01-03", 0, [(0, 0.0); 3]),
+        ] {
+            let range = DateRange {
+                from: date(from),
+                to: date(to),
+                today: date(second),
+            };
+            STATEMENTS.set(0);
+            conn.trace(Some(|_| STATEMENTS.set(STATEMENTS.get() + 1)));
+            assert!(compute_funnel_summaries(&conn, id, &[], &range)
+                .unwrap()
+                .is_empty());
+            assert_eq!(STATEMENTS.get(), 0);
+            let batch = compute_funnel_summaries(&conn, id, &funnels, &range).unwrap();
+            conn.trace(None);
+            assert_eq!(batch.len(), funnels.len());
+            for ((summary, funnel), counts) in batch.iter().zip(&funnels).zip(expected) {
+                let individual = compute_funnel_stats(&conn, id, funnel, &range).unwrap();
+                let last = individual.steps.last().unwrap();
+                assert_eq!(summary.id, funnel.id);
+                assert_eq!(summary.steps, funnel.steps);
+                assert_eq!(summary.total_sessions, total);
+                assert_eq!(summary.total_sessions, individual.total_sessions);
+                assert_eq!((summary.conversions, summary.conversion_rate), counts);
+                assert_eq!(counts, (last.sessions, last.conversion_rate));
+            }
+            assert_eq!(STATEMENTS.get(), 1, "batch should scan events once");
+        }
     }
 
     #[test]

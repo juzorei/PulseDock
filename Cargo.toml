@@ -2,7 +2,7 @@
 name = "pulsedock"
 version = "1.0.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.88"
 description = "Cookieless web analytics in a single self-hosted Rust binary"
 license = "AGPL-3.0-only"
 publish = false
@@ -33,5 +33,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 
 [dev-dependencies]
+rusqlite = { version = "0.32", features = ["trace"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

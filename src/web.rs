@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use axum::extract::rejection::{FormRejection, JsonRejection};
+use axum::extract::rejection::{FormRejection, JsonRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Form, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -291,13 +291,20 @@ pub async fn api_create_site(
     }
 }
 
+type DateQuery = Result<Query<StatsQuery>, QueryRejection>;
+
+fn query_range(query: DateQuery, today: chrono::NaiveDate) -> Result<DateRange, String> {
+    let Query(query) = query.map_err(|_| "specify 'from' and 'to' at most once each")?;
+    stats::resolve_range(&query, today)
+}
+
 /// `GET /api/sites/{site_id}/stats?from=YYYY-MM-DD&to=YYYY-MM-DD`
 ///
 /// Public read-only: no admin token is required, matching the UI dashboard.
 pub async fn api_site_stats(
     State(state): State<AppState>,
     Path(site_id): Path<String>,
-    Query(query): Query<StatsQuery>,
+    query: DateQuery,
 ) -> Response {
     let record = match state.db.find_site(&site_id) {
         Ok(Some(record)) => record,
@@ -306,7 +313,7 @@ pub async fn api_site_stats(
     };
 
     let today = stats::today_utc();
-    let range = match stats::resolve_range(&query, today) {
+    let range = match query_range(query, today) {
         Ok(range) => range,
         Err(message) => return api_error(StatusCode::BAD_REQUEST, message),
     };
@@ -343,7 +350,7 @@ fn goal_error_message(err: &GoalError) -> String {
 pub async fn api_list_goals(
     State(state): State<AppState>,
     Path(site_id): Path<String>,
-    Query(query): Query<StatsQuery>,
+    query: DateQuery,
     headers: HeaderMap,
 ) -> Response {
     if !is_authorized(&state, &headers) {
@@ -355,7 +362,7 @@ pub async fn api_list_goals(
         Err(err) => return internal_error("failed to look up site", err),
     };
 
-    let range = match stats::resolve_range(&query, stats::today_utc()) {
+    let range = match query_range(query, stats::today_utc()) {
         Ok(range) => range,
         Err(message) => return api_error(StatusCode::BAD_REQUEST, message),
     };
@@ -461,7 +468,7 @@ fn funnel_error_message(err: &FunnelError) -> String {
 pub async fn api_list_funnels(
     State(state): State<AppState>,
     Path(site_id): Path<String>,
-    Query(query): Query<StatsQuery>,
+    query: DateQuery,
     headers: HeaderMap,
 ) -> Response {
     if !is_authorized(&state, &headers) {
@@ -473,7 +480,7 @@ pub async fn api_list_funnels(
         Err(err) => return internal_error("failed to look up site", err),
     };
 
-    let range = match stats::resolve_range(&query, stats::today_utc()) {
+    let range = match query_range(query, stats::today_utc()) {
         Ok(range) => range,
         Err(message) => return api_error(StatusCode::BAD_REQUEST, message),
     };
@@ -574,7 +581,7 @@ pub async fn api_delete_funnel(
 pub async fn api_funnel_stats(
     State(state): State<AppState>,
     Path((site_id, funnel_id)): Path<(String, i64)>,
-    Query(query): Query<StatsQuery>,
+    query: DateQuery,
     headers: HeaderMap,
 ) -> Response {
     if !is_authorized(&state, &headers) {
@@ -592,7 +599,7 @@ pub async fn api_funnel_stats(
         Err(err) => return internal_error("failed to look up funnel", err),
     };
 
-    let range = match stats::resolve_range(&query, stats::today_utc()) {
+    let range = match query_range(query, stats::today_utc()) {
         Ok(range) => range,
         Err(message) => return api_error(StatusCode::BAD_REQUEST, message),
     };
@@ -692,7 +699,7 @@ pub async fn index_page(State(state): State<AppState>) -> Response {
 pub async fn dashboard_page(
     State(state): State<AppState>,
     Path(site_id): Path<String>,
-    Query(query): Query<StatsQuery>,
+    query: DateQuery,
     headers: HeaderMap,
 ) -> Response {
     let today = stats::today_utc();
@@ -709,7 +716,7 @@ pub async fn dashboard_page(
         }
     };
 
-    let (range, notice) = match stats::resolve_range(&query, today) {
+    let (range, notice) = match query_range(query, today) {
         Ok(range) => (range, None),
         Err(message) => (
             DateRange::last_days(today, stats::DEFAULT_RANGE_DAYS),
@@ -2306,7 +2313,7 @@ fn show_x_label(index: usize, len: usize) -> bool {
         return true;
     }
     let step = ((len as f64) / 6.0).ceil().max(1.0) as usize;
-    index % step == 0
+    index.is_multiple_of(step)
 }
 
 fn short_day_label(day: &str) -> String {
@@ -2327,7 +2334,7 @@ fn format_number(value: i64) -> String {
         output.push('-');
     }
     for (index, ch) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
             output.push('\u{00a0}');
         }
         output.push(ch);

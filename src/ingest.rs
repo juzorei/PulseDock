@@ -21,6 +21,8 @@ use crate::web::AppState;
 
 /// Maximum accepted body size for `POST /api/event` (bytes).
 pub const MAX_EVENT_BODY_BYTES: usize = 16 * 1024;
+pub(crate) const EVENT_NAME_MAX_CHARS: usize = 120;
+pub(crate) const PATH_MAX_CHARS: usize = 512;
 const SESSION_SLOT_SECONDS: i64 = 30 * 60;
 
 #[derive(Debug, Deserialize)]
@@ -189,7 +191,7 @@ fn extract_event_name(payload: &EventPayload) -> Result<String, &'static str> {
     let name = from_name
         .or(from_event)
         .ok_or("event name is required in `name` or `event`")?;
-    if name.chars().count() > 120 {
+    if name.chars().count() > EVENT_NAME_MAX_CHARS {
         return Err("event name must be at most 120 characters");
     }
     Ok(name.to_string())
@@ -243,7 +245,7 @@ pub fn normalize_path(raw_path: Option<&str>, url: Option<&str>) -> String {
     } else {
         format!("/{pathname}")
     };
-    truncate_chars(&normalized, 512)
+    truncate_chars(&normalized, PATH_MAX_CHARS)
 }
 
 /// Extract the lowercase host name from an HTTP referrer URL.
