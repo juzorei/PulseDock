@@ -3,7 +3,7 @@
 [![CI](https://github.com/juzorei/PulseDock/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/juzorei/PulseDock/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/juzorei/PulseDock)](https://github.com/juzorei/PulseDock/releases)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
-[![Rust 1.80+](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](https://www.rust-lang.org/)
+[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org/)
 
 Cookieless, self-hosted web analytics in one Rust binary: SQLite storage, a small
 tracker, event ingestion, a JSON API and a server-rendered dashboard without
@@ -74,7 +74,7 @@ Expand-Archive $archive -DestinationPath .
 
 ### Build from source
 
-Requirements: Rust 1.80 or newer and a C compiler (SQLite is compiled in via the
+Requirements: Rust 1.88 or newer and a C compiler (SQLite is compiled in via the
 `bundled` `rusqlite` feature).
 
 ```bash
@@ -303,8 +303,10 @@ Date ranges:
 - With no parameters the range is the last 30 days ending today (inclusive).
 - With only `from`, `to` defaults to today; with only `to`, `from` defaults to
   29 days before `to`.
-- `from` later than `to`, malformed dates or a range longer than 3660 days
-  return `400`. Unknown sites return `404`.
+- Supply `from` and `to` at most once each. Repeated parameters, malformed dates,
+  `from` later than `to` or a range longer than 3660 days return a JSON `400`
+  error on the stats, goal and funnel APIs. The dashboard instead shows a notice
+  and falls back to the last 30 days. Unknown sites return `404`.
 
 Metric definitions:
 
@@ -339,7 +341,12 @@ unique per site), a `kind` and a non-empty `target`:
 - `kind: "path"` — matches pageviews with `events.path = target`.
 
 Fields are normalized: `name` and `target` are trimmed, `kind` is trimmed and
-lowercased, and only `event` or `path` are accepted.
+lowercased, and only `event` or `path` are accepted. Targets must match what
+[ingestion](#event-ingestion-post-apievent) stores. Event names are 1–120
+characters. Paths are 1–512 characters, start with `/` (including `/` itself)
+and contain no query (`?`) or fragment (`#`). Use `/pricing`, not `pricing`,
+a full URL or `/pricing?plan=pro`. Both the API and dashboard forms reject
+invalid targets instead of silently rewriting or truncating them.
 
 Create a goal (`201` on success, `400` on validation errors, `404` for an
 unknown site, `409` when the name already exists for the site):
@@ -391,8 +398,10 @@ A funnel has:
 
 - a `name` of 1–64 characters, unique per site;
 - `steps`: an array of **2 to 8** steps (a single-step funnel is rejected);
-- each step is `{ "kind": "event" | "path", "target": "..." }` where `kind` is
-  trimmed and lowercased, `target` is trimmed and must be non-empty.
+- each step is `{ "kind": "event" | "path", "target": "..." }`. The kind and
+  target follow the same [validation rules as goals](#goals), including the
+  120-character event name and 512-character path limits. Errors identify the
+  invalid step, starting at step 1.
 
 `steps_json` is stored as a JSON array, for example:
 
@@ -445,6 +454,8 @@ curl -H "Authorization: Bearer $PULSEDOCK_ADMIN_TOKEN" \
 ]
 ```
 
+The dashboard and funnel list compute all summaries in one ordered pass over
+that site's events in the selected range. Each funnel advances independently.
 `total_sessions` is the number of distinct sessions with any event in range.
 `conversions` is the number of sessions that reached the **last step**, and
 `conversion_rate` is that number divided by the number of sessions that reached
@@ -646,8 +657,9 @@ cargo test --all-targets --locked
 cargo build --release --locked
 ```
 
-CI runs these checks on `ubuntu-latest` and `windows-latest`. Release tags
-`v*` trigger `.github/workflows/release.yml`, which verifies that the tag
+CI runs these checks on `ubuntu-latest` and `windows-latest`. A separate Ubuntu
+job checks all targets and features against the lockfile on Rust 1.88.0.
+Release tags `v*` trigger `.github/workflows/release.yml`, which verifies that the tag
 matches the version in `Cargo.toml`, builds both targets with `--locked
 --target`, packages the archives listed in [Installation](#installation) and
 publishes them with a SHA-256 checksum file.

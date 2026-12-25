@@ -5,6 +5,18 @@ All notable changes to PulseDock are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Set the minimum supported Rust version to 1.88 to match locked dependencies and added a dedicated CI check.
+- Funnel lists and dashboards now compute all funnel summaries in one ordered pass over the selected events.
+
+### Fixed
+
+- Goal and funnel creation now rejects targets that ingestion cannot store unchanged, including paths without a leading slash, queries, fragments and overlong targets.
+- Repeated `from` or `to` parameters now return JSON `400` errors on stats, goal and funnel endpoints. The dashboard shows a notice and the default 30-day range.
+
 ## [1.0.0] - 2026-12-23
 
 ### Added
@@ -76,4 +88,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `LICENSE`, `CHANGELOG.md` and `pulsedock.toml.example`, generates
   `pulsedock-vX.Y.Z-SHA256SUMS.txt` and publishes a GitHub Release.
 
+[Unreleased]: https://github.com/juzorei/PulseDock/compare/v1.0.0...HEAD
 [1.0.0]: https://github.com/juzorei/PulseDock/releases/tag/v1.0.0
